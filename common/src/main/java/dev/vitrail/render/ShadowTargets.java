@@ -251,6 +251,7 @@ final class ShadowTargets {
 
 	/** Load-ops waiting for the first shadow pass of the frame, or a standalone encode if none opens. */
 	private final Vector4fc[] pendingColour = new Vector4fc[MAX_COLOURS];
+	private int pendingColourCount;
 	private boolean pendingDepth;
 
 	/**
@@ -289,8 +290,8 @@ final class ShadowTargets {
 
 		this.depths = List.copyOf(depths);
 		this.ceiling = Math.clamp(ceiling, 1, MAX_COLOURS);
-		SortedSet<Integer> live = new TreeSet<>(Set.of(0));
-		named.stream().filter(index -> index > 0 && index < this.ceiling).forEach(live::add);
+		SortedSet<Integer> live = new TreeSet<>();
+		named.stream().filter(index -> index >= 0 && index < this.ceiling).forEach(live::add);
 		this.live = List.copyOf(live);
 	}
 
@@ -469,8 +470,13 @@ final class ShadowTargets {
 
 	Optional<Vector4fc> takeColourClear(int index) {
 		Vector4fc colour = this.pendingColour[index];
+		if (colour == null) {
+			return Optional.empty();
+		}
+
 		this.pendingColour[index] = null;
-		return colour == null ? Optional.empty() : Optional.of(colour);
+		this.pendingColourCount--;
+		return Optional.of(colour);
 	}
 
 	OptionalDouble takeDepthClear() {
@@ -482,27 +488,35 @@ final class ShadowTargets {
 		return OptionalDouble.of(FAR);
 	}
 
+	boolean hasPendingClears() {
+		return this.pendingDepth || this.pendingColourCount > 0;
+	}
+
 	/** Standalone clears for whatever the pass about to open will not write. */
 	void flushPending(CommandEncoder encoder) {
-		if (this.depth == null) {
+		if (this.depth == null || !hasPendingClears()) {
 			return;
 		}
 
 		List<GpuTextureView> colours = new ArrayList<>(this.live.size());
 		List<Vector4fc> colourValues = new ArrayList<>(this.live.size());
-		for (int index : this.live) {
-			if (this.pendingColour[index] == null) {
-				continue;
+		if (this.pendingColourCount > 0) {
+			for (int index : this.live) {
+				if (this.pendingColour[index] == null) {
+					continue;
+				}
+
+				GpuTextureView view = colour(index);
+				if (view == null) {
+					continue;
+				}
+
+				colours.add(view);
+				colourValues.add(this.pendingColour[index]);
+				this.pendingColour[index] = null;
 			}
 
-			GpuTextureView view = colour(index);
-			if (view == null) {
-				continue;
-			}
-
-			colours.add(view);
-			colourValues.add(this.pendingColour[index]);
-			this.pendingColour[index] = null;
+			this.pendingColourCount = 0;
 		}
 
 		boolean depth = this.pendingDepth;
@@ -532,6 +546,7 @@ final class ShadowTargets {
 	private void stash() {
 		this.copied = false;
 		this.pendingDepth = false;
+		this.pendingColourCount = 0;
 		for (int index : this.live) {
 			this.pendingColour[index] = null;
 		}
@@ -550,6 +565,7 @@ final class ShadowTargets {
 		for (int index : this.live) {
 			if (this.colours[index] != null && wanted(index)) {
 				this.pendingColour[index] = this.clearColours.get(index);
+				this.pendingColourCount++;
 			}
 		}
 	}
@@ -572,11 +588,15 @@ final class ShadowTargets {
 	/** Each colour target's format and whether the pack keeps it, for the allocation's own line. */
 	private String describe() {
 		StringBuilder text = new StringBuilder();
-		for (int index : this.live) {
-			text.append(text.isEmpty() ? "" : " and ")
-					.append("shadowcolor").append(index)
-					.append(" as ").append(this.formats.get(index))
-					.append(this.asked.get(index).clear() ? "" : ", which the pack keeps between frames");
+		if (this.live.isEmpty()) {
+			text.append("no shadow colour targets");
+		} else {
+			for (int index : this.live) {
+				text.append(text.isEmpty() ? "" : " and ")
+						.append("shadowcolor").append(index)
+						.append(" as ").append(this.formats.get(index))
+						.append(this.asked.get(index).clear() ? "" : ", which the pack keeps between frames");
+			}
 		}
 
 		int zero = levels(0);
@@ -623,8 +643,7 @@ final class ShadowTargets {
 			this.noTranslucentsView = RenderSystem.getDevice().createTextureView(this.noTranslucents);
 		}
 
-		encoder.copyTextureToTexture(this.depth, this.noTranslucents, 0, 0, 0, 0, 0, this.resolution,
-				this.resolution);
+		BatchTransfers.copyAll(encoder, List.of(this.depth), List.of(this.noTranslucents));
 		this.copied = true;
 	}
 
@@ -646,12 +665,19 @@ final class ShadowTargets {
 			return;
 		}
 
-		this.chainWritten[0] = MipmapReduction.generate(encoder, this.depth);
-		// Its own chain over its own base, which the copy has just written. Left out, the levels of
-		// shadowtex1 would hold the average of whatever the last fill saw, which is a frame of the
-		// world older than the base under them.
-		this.chainWritten[1] = this.noTranslucents != null
-				&& MipmapReduction.generate(encoder, this.noTranslucents);
+		boolean wantZero = this.depth.getMipLevels() > 1;
+		boolean wantOne = this.copied && this.noTranslucents != null
+				&& this.noTranslucents.getMipLevels() > 1;
+		if (wantZero && wantOne) {
+			boolean ok = MipmapReduction.generateAll(encoder,
+					List.of(this.depth, this.noTranslucents));
+			this.chainWritten[0] = ok;
+			this.chainWritten[1] = ok;
+			return;
+		}
+
+		this.chainWritten[0] = wantZero && MipmapReduction.generate(encoder, this.depth);
+		this.chainWritten[1] = wantOne && MipmapReduction.generate(encoder, this.noTranslucents);
 	}
 
 	/**
@@ -670,8 +696,10 @@ final class ShadowTargets {
 			this.keptDepth = store("Vitrail kept shadow depth", this.depth.getFormat());
 		}
 
-		encoder.copyTextureToTexture(this.depth, this.keptDepth, 0, 0, 0, 0, 0, this.resolution,
-				this.resolution);
+		List<GpuTexture> sources = new ArrayList<>(1 + this.live.size());
+		List<GpuTexture> destinations = new ArrayList<>(1 + this.live.size());
+		sources.add(this.depth);
+		destinations.add(this.keptDepth);
 		for (int index : this.live) {
 			GpuTexture colour = colourTexture(index);
 			if (colour == null) {
@@ -683,9 +711,11 @@ final class ShadowTargets {
 						colour.getFormat());
 			}
 
-			encoder.copyTextureToTexture(colour, this.keptColour[index], 0, 0, 0, 0, 0,
-					this.resolution, this.resolution);
+			sources.add(colour);
+			destinations.add(this.keptColour[index]);
 		}
+
+		BatchTransfers.copyAll(encoder, sources, destinations);
 
 		if (!this.kept) {
 			Vitrail.logger().info("Shadow map store taken, so a later frame may put the opaque world "
@@ -708,15 +738,19 @@ final class ShadowTargets {
 			return false;
 		}
 
-		encoder.copyTextureToTexture(this.keptDepth, this.depth, 0, 0, 0, 0, 0, this.resolution,
-				this.resolution);
+		List<GpuTexture> sources = new ArrayList<>(1 + this.live.size());
+		List<GpuTexture> destinations = new ArrayList<>(1 + this.live.size());
+		sources.add(this.keptDepth);
+		destinations.add(this.depth);
 		for (int index : this.live) {
 			GpuTexture colour = colourTexture(index);
 			if (colour != null && this.keptColour[index] != null) {
-				encoder.copyTextureToTexture(this.keptColour[index], colour, 0, 0, 0, 0, 0,
-						this.resolution, this.resolution);
+				sources.add(this.keptColour[index]);
+				destinations.add(colour);
 			}
 		}
+
+		BatchTransfers.copyAll(encoder, sources, destinations);
 
 		this.copied = false;
 		// The store holds level nought alone, so a restore leaves the levels above it standing for
@@ -730,6 +764,23 @@ final class ShadowTargets {
 		}
 
 		return true;
+	}
+
+	/** Releases the kept amortisation textures when shadow reuse is switched off. */
+	void releaseKept() {
+		this.kept = false;
+		this.saidRestored = false;
+		if (this.keptDepth != null) {
+			this.keptDepth.close();
+			this.keptDepth = null;
+		}
+
+		for (int index = 0; index < MAX_COLOURS; index++) {
+			if (this.keptColour[index] != null) {
+				this.keptColour[index].close();
+				this.keptColour[index] = null;
+			}
+		}
 	}
 
 	/** Whether a map is in the store at all, which is what says a frame may restore rather than draw. */
@@ -874,17 +925,6 @@ final class ShadowTargets {
 
 		// The store goes with the images it was taken from: a map kept at one size is not a map at
 		// another, and the restore would be refused for a size mismatch rather than for the reason.
-		this.kept = false;
-		if (this.keptDepth != null) {
-			this.keptDepth.close();
-			this.keptDepth = null;
-		}
-
-		for (int index = 0; index < MAX_COLOURS; index++) {
-			if (this.keptColour[index] != null) {
-				this.keptColour[index].close();
-				this.keptColour[index] = null;
-			}
-		}
+		releaseKept();
 	}
 }

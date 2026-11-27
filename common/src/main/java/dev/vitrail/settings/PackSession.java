@@ -38,11 +38,12 @@ import java.util.Set;
  *                 says there why
  */
 public record PackSession(Path gameDirectory, Path packPath, String packFileName, PackMenu menu,
-		Set<String> declared, SettingsFile.Carried carried, SettingsFile.Stored saved,
-		Map<String, OptionValue> forced) {
+		Set<String> declared, List<String> requiredFeatures, SettingsFile.Carried carried,
+		SettingsFile.Stored saved, Map<String, OptionValue> forced) {
 
 	public PackSession {
 		declared = Set.copyOf(declared);
+		requiredFeatures = List.copyOf(requiredFeatures);
 	}
 
 	public static PackSession read(Path gameDirectory, Path packPath, String languageCode)
@@ -51,13 +52,16 @@ public record PackSession(Path gameDirectory, Path packPath, String packFileName
 
 		PackMenu menu;
 		Set<String> declared;
+		List<String> requiredFeatures;
 		// One opening for both, the index being what the menu is built from anyway. Read here rather
 		// than left to the loader further down because the layers are resolved before a program is
 		// translated, and a value dropped has to be named at the moment it is dropped.
 		try (ShaderPackSource source = ShaderPackSource.open(packPath)) {
 			OptionIndex index = source.options();
+			ShaderProperties properties = ShaderProperties.parse(source);
 			declared = index.names();
-			menu = PackMenu.build(source.packName(), index, ShaderProperties.parse(source),
+			requiredFeatures = properties.requiredFeatures();
+			menu = PackMenu.build(source.packName(), index, properties,
 					PackLang.read(source, languageCode));
 		}
 
@@ -80,7 +84,8 @@ public record PackSession(Path gameDirectory, Path packPath, String packFileName
 			carried = new SettingsFile.Carried(SettingsFile.Carry.FAILED, "", SettingsFile.legacy(gameDirectory, packFileName));
 		}
 
-		return new PackSession(gameDirectory, packPath, packFileName, menu, declared, carried,
+		return new PackSession(gameDirectory, packPath, packFileName, menu, declared,
+				requiredFeatures, carried,
 				SettingsFile.read(SettingsFile.of(gameDirectory, packFileName)),
 				SettingsLayers.forced(gameDirectory));
 	}

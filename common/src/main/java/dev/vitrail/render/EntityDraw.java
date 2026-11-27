@@ -39,6 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -901,7 +902,7 @@ public final class EntityDraw extends FamilyDraw {
 	 * them they carry every experience orb, every translucent item sheet and the translucent type of
 	 * every living entity.
 	 */
-	private static final Map<RenderPipeline, Element> ELEMENTS = new LinkedHashMap<>();
+	private static final Map<RenderPipeline, Element> ELEMENTS = new IdentityHashMap<>();
 
 	static {
 		put(new Element(RenderPipelines.ENTITY_SOLID, "solid", ENTITIES, AlphaTest.OFF));
@@ -1041,7 +1042,7 @@ public final class EntityDraw extends FamilyDraw {
 	 * device caches a shader under and two pieces sharing one name would hand the second whatever the
 	 * first compiled to.
 	 */
-	private static final Map<RenderPipeline, Element> BLOCK_ELEMENTS = new LinkedHashMap<>();
+	private static final Map<RenderPipeline, Element> BLOCK_ELEMENTS = new IdentityHashMap<>();
 
 	static {
 		// Derived from the table above, which Java has already run: static initialisers go in source
@@ -1126,8 +1127,8 @@ public final class EntityDraw extends FamilyDraw {
 	 * {@code AvatarRenderer.renderHand} submits the arm with {@code RenderTypes.entityTranslucent}
 	 * ({@code AvatarRenderer.java:288}), and that pipeline blends.
 	 */
-	private static final Map<RenderPipeline, Element> HAND_ELEMENTS = new LinkedHashMap<>();
-	private static final Map<RenderPipeline, Element> HAND_WATER_ELEMENTS = new LinkedHashMap<>();
+	private static final Map<RenderPipeline, Element> HAND_ELEMENTS = new IdentityHashMap<>();
+	private static final Map<RenderPipeline, Element> HAND_WATER_ELEMENTS = new IdentityHashMap<>();
 
 	static {
 		// Derived from the mob table like the block one above and for the same reason: a row too many
@@ -1204,7 +1205,7 @@ public final class EntityDraw extends FamilyDraw {
 	 * stage having their own ({@code :509} and {@code :599}), so unlike the main table there is no
 	 * second answer for a block entity here.
 	 */
-	private static final Map<RenderPipeline, Element> SHADOW_ELEMENTS = new LinkedHashMap<>();
+	private static final Map<RenderPipeline, Element> SHADOW_ELEMENTS = new IdentityHashMap<>();
 
 	static {
 		shadowTwins(ELEMENTS);
@@ -1482,7 +1483,7 @@ public final class EntityDraw extends FamilyDraw {
 	 * table</strong>: a row here is one piece bound to one side of the deferred stage, and the
 	 * overlay arrives on both. {@link #CRUMBLING_EARLY} carries them.
 	 */
-	private static final Map<RenderPipeline, Element> FIXED = new LinkedHashMap<>();
+	private static final Map<RenderPipeline, Element> FIXED = new IdentityHashMap<>();
 
 	static {
 		FIXED.put(RenderPipelines.EYES, new Element(RenderPipelines.EYES, "eyes", SPIDER_EYES,
@@ -1649,9 +1650,13 @@ public final class EntityDraw extends FamilyDraw {
 	/** The pass a run of draws is being recorded into, or null between runs. */
 	private RenderPass open;
 
-	/** The program that pass was opened for, and the pipeline it was prepared with. */
+	/** The program that pass was opened for, and the scissor state last set on it. */
 	private EntityProgram drawing;
-	private RenderPipeline bound;
+	private boolean scissorEnabled;
+	private int scissorX;
+	private int scissorY;
+	private int scissorWidth;
+	private int scissorHeight;
 
 	EntityDraw(PackChain owner, Path packPath, String place, Map<String, OptionValue> chosen,
 			String profile, PackValues values, int load, ChainPlan plan, TargetPlan chainTargets,
@@ -2082,7 +2087,6 @@ public final class EntityDraw extends FamilyDraw {
 						: texture.textureView(),
 				texture == null ? null : texture.sampler());
 
-		GraphicsApi.setPipeline(this.open, this.bound);
 		scissor(prepared.scissorState());
 		program.bind(this.open);
 
@@ -2191,11 +2195,12 @@ public final class EntityDraw extends FamilyDraw {
 
 		CommandEncoder encoder = device.createCommandEncoder();
 		this.open = descriptor == null
-				? encoder.createRenderPass(() -> LABEL, colour, Optional.empty(), depth,
-						OptionalDouble.empty())
+				? encoder.createRenderPass(() -> LABEL, colour,
+						GameRender.takeFeaturesClear(colour), depth, OptionalDouble.empty())
 				: GeometryHold.open(encoder, descriptor);
 		this.drawing = program;
-		this.bound = pipeline;
+		this.scissorEnabled = false;
+		GraphicsApi.setPipeline(this.open, pipeline);
 
 		return true;
 	}
@@ -2315,14 +2320,15 @@ public final class EntityDraw extends FamilyDraw {
 		RenderPass pass = this.open;
 		this.open = null;
 		this.drawing = null;
-		this.bound = null;
+		this.scissorEnabled = false;
 		if (pass != null) {
 			pass.close();
 		}
 	}
 
 	/**
-	 * The scissor the game set for this draw, said again for every draw of a run.
+	 * The scissor the game set for this draw, updated only when the rectangle or enabled state
+	 * changes within the run.
 	 * <p>
 	 * Both ways round and not only the enabling one: the state belongs to the draw and the pass
 	 * outlives it, so a rectangle left standing from the draw before would cut whatever comes next
@@ -2330,9 +2336,22 @@ public final class EntityDraw extends FamilyDraw {
 	 */
 	private void scissor(ScissorState state) {
 		if (state.enabled()) {
-			this.open.enableScissor(state.x(), state.y(), state.width(), state.height());
-		} else {
+			int x = state.x();
+			int y = state.y();
+			int width = state.width();
+			int height = state.height();
+			if (!this.scissorEnabled || this.scissorX != x || this.scissorY != y
+					|| this.scissorWidth != width || this.scissorHeight != height) {
+				this.open.enableScissor(x, y, width, height);
+				this.scissorEnabled = true;
+				this.scissorX = x;
+				this.scissorY = y;
+				this.scissorWidth = width;
+				this.scissorHeight = height;
+			}
+		} else if (this.scissorEnabled) {
 			this.open.disableScissor();
+			this.scissorEnabled = false;
 		}
 	}
 

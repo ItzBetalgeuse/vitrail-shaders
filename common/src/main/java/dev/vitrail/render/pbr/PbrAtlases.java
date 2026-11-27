@@ -16,6 +16,7 @@ import net.minecraft.server.packs.resources.ResourceManager;
 import java.io.InputStream;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -63,11 +64,20 @@ public final class PbrAtlases {
 	 * hold a companion nothing can ever reach again.
 	 */
 	private static final Map<Identifier, PbrAtlas> ATLASES = new HashMap<>();
+	private static final Map<GpuTexture, PbrAtlas> BY_TEXTURE = new IdentityHashMap<>();
 
 	/** The one convention this engine knows a symbol and a reduction for. */
 	private static final String LAB_PBR = "lab-pbr";
 
 	private static EngineDefines.TextureFormat format;
+
+	/**
+	 * Cached index of all {@code _n.png} and {@code _s.png} resources for the active
+	 * {@link ResourceManager}, avoiding thousands of sequential {@code getResource} misses when no
+	 * PBR resource pack is active.
+	 */
+	private static ResourceManager scannedResources;
+	private static Map<Identifier, Resource> pbrResources = Map.of();
 
 	private PbrAtlases() {
 	}
@@ -113,13 +123,20 @@ public final class PbrAtlases {
 
 		PbrAtlas previous = ATLASES.remove(atlas);
 		if (previous != null) {
+			BY_TEXTURE.remove(previous.base());
 			previous.close();
 		}
 
+		Map<Identifier, Resource> available = pbrResources(resources);
+		if (available.isEmpty()) {
+			return;
+		}
+
 		try {
-			PbrAtlas read = PbrAtlas.read(atlas, texture, sprites, resources, labPbr());
+			PbrAtlas read = PbrAtlas.read(atlas, texture, sprites, available, labPbr());
 			if (read != null) {
 				ATLASES.put(atlas, read);
+				BY_TEXTURE.put(read.base(), read);
 			}
 		} catch (GpuDeviceLossException e) {
 			throw e;
@@ -139,17 +156,12 @@ public final class PbrAtlases {
 	 * @param atlas the image the pass draws with, which is null for every family that has none
 	 */
 	public static GpuTextureView view(GpuTextureView atlas, PbrMap map) {
-		if (atlas == null) {
+		if (atlas == null || BY_TEXTURE.isEmpty()) {
 			return null;
 		}
 
-		for (PbrAtlas built : ATLASES.values()) {
-			if (built.follows(atlas)) {
-				return built.view(map);
-			}
-		}
-
-		return null;
+		PbrAtlas built = BY_TEXTURE.get(atlas.texture());
+		return built == null ? null : built.view(map);
 	}
 
 	/**
@@ -205,6 +217,39 @@ public final class PbrAtlases {
 	public static void close() {
 		ATLASES.values().forEach(PbrAtlas::close);
 		ATLASES.clear();
+		BY_TEXTURE.clear();
+		scannedResources = null;
+		pbrResources = Map.of();
+	}
+
+	private static Map<Identifier, Resource> pbrResources(ResourceManager resources) {
+		if (resources == scannedResources) {
+			return pbrResources;
+		}
+
+		Map<Identifier, Resource> textures = resources.listResources("textures", PbrAtlases::isPbrPng);
+		Map<Identifier, Resource> cit = resources.listResources("optifine/cit", PbrAtlases::isPbrPng);
+		Map<Identifier, Resource> combined;
+		if (textures.isEmpty() && cit.isEmpty()) {
+			combined = Map.of();
+		} else if (cit.isEmpty()) {
+			combined = textures;
+		} else if (textures.isEmpty()) {
+			combined = cit;
+		} else {
+			combined = new HashMap<>(textures.size() + cit.size());
+			combined.putAll(textures);
+			combined.putAll(cit);
+		}
+
+		scannedResources = resources;
+		pbrResources = combined;
+		return combined;
+	}
+
+	private static boolean isPbrPng(Identifier id) {
+		String path = id.getPath();
+		return path.endsWith("_n.png") || path.endsWith("_s.png");
 	}
 
 	/**

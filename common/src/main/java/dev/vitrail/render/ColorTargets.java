@@ -30,10 +30,11 @@ import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import org.joml.Vector4f;
 import org.joml.Vector4fc;
+import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -241,7 +242,7 @@ final class ColorTargets {
 	private final Map<Integer, GpuFormat> formats = new LinkedHashMap<>();
 
 	/** The filter each carried target is sampled with, settled with its format. */
-	private final Map<Integer, FilterMode> filters = new LinkedHashMap<>();
+	private final FilterMode[] filters = new FilterMode[TargetName.MAX_TARGETS];
 	private final Map<Integer, Vector4fc> clearColours = new LinkedHashMap<>();
 
 	/**
@@ -254,8 +255,8 @@ final class ColorTargets {
 	 * pack named a colour of its own instead.
 	 */
 	private final boolean fogCleared;
-	private final Map<Integer, TargetSurface> mainSide = new LinkedHashMap<>();
-	private final Map<Integer, TargetSurface> altSide = new LinkedHashMap<>();
+	private final TargetSurface[] mainSide = new TargetSurface[TargetName.MAX_TARGETS];
+	private final TargetSurface[] altSide = new TargetSurface[TargetName.MAX_TARGETS];
 	private final Set<Integer> fellBack = new TreeSet<>();
 	private final List<String> notes = new ArrayList<>();
 
@@ -406,7 +407,7 @@ final class ColorTargets {
 			TargetDirectives.Colour colour = directives.clearColour(index);
 			TargetFormat format = directives.format(index).used();
 			this.formats.put(index, GpuFormats.of(format));
-			this.filters.put(index, GpuFormats.filterFor(format));
+			this.filters[index] = GpuFormats.filterFor(format);
 			this.clearColours.put(index, new Vector4f(colour.r(), colour.g(), colour.b(), colour.a()));
 		}
 
@@ -573,20 +574,21 @@ final class ColorTargets {
 		// recorded is owed again, and stays owed while anything of it is still on the books.
 		this.fullDeferOwed &= !this.pendingClears.isEmpty();
 
-		boolean full = this.clearOwed || this.fullDeferOwed;
+		boolean clearedAllNow = this.clearOwed;
+		boolean full = clearedAllNow || this.fullDeferOwed;
 
 		// The written part, on the flag a reallocation raises and nothing carries forward. Hanging
 		// it off `full` instead would run all of this on every frame of a warm up, where the targets
 		// are opened and the frame handed back before any pass exists: four clears of their own, the
 		// noise field written out again, and every texture the pack ships uploaded again, once per
 		// frame for as long as programs are still compiling.
-		if (this.clearOwed) {
-			clear(encoder, this.black, OPAQUE_BLACK);
-			clear(encoder, this.white, OPAQUE_WHITE);
-			clear(encoder, this.grey, MID_GREY);
-			clear(encoder, this.unwritten, UNWRITTEN);
-			uploadNoise(encoder);
-			this.packSurfaces.forEach((image, surface) -> upload(encoder, surface, image.pixels()));
+		if (clearedAllNow) {
+			List<GpuTexture> textures = new ArrayList<>(4 + this.plan.ordered().size() * 2);
+			List<Vector4fc> colours = new ArrayList<>(4 + this.plan.ordered().size() * 2);
+			collectClear(textures, colours, this.black, OPAQUE_BLACK);
+			collectClear(textures, colours, this.white, OPAQUE_WHITE);
+			collectClear(textures, colours, this.grey, MID_GREY);
+			collectClear(textures, colours, this.unwritten, UNWRITTEN);
 
 			// Every half of every target, here and now rather than as a load-op. A half no pass
 			// attaches while the programs are still compiling keeps its load-op on the books until
@@ -599,9 +601,13 @@ final class ColorTargets {
 				Vector4fc colour = this.fogCleared && index == FOG_TARGET
 						? fog
 						: this.clearColours.get(index);
-				clear(encoder, this.mainSide.get(index), colour);
-				clear(encoder, this.altSide.get(index), colour);
+				collectClear(textures, colours, this.mainSide[index], colour);
+				collectClear(textures, colours, this.altSide[index], colour);
 			}
+
+			BatchTransfers.clearAll(encoder, textures, colours);
+			uploadNoise(encoder);
+			this.packSurfaces.forEach((image, surface) -> upload(encoder, surface, image.pixels()));
 		}
 
 		this.pendingClears.clear();
@@ -612,28 +618,29 @@ final class ColorTargets {
 		// two, and the seed would repaint the pack's geometry over most of the screen.
 		defer(this.coverage, UNWRITTEN);
 
-		for (int index : this.plan.ordered()) {
-			// A full clear ignores colortexNClear: a target that is kept from one frame to the
-			// next still has to start from something known the first time it is written.
-			if (!full && !this.plan.directives().clears(index)) {
-				continue;
-			}
+		if (!clearedAllNow) {
+			for (int index : this.plan.ordered()) {
+				// A full clear ignores colortexNClear: a target that is kept from one frame to the
+				// next still has to start from something known the first time it is written.
+				if (!full && !this.plan.directives().clears(index)) {
+					continue;
+				}
 
-			Vector4fc colour = this.fogCleared && index == FOG_TARGET
-					? fog
-					: this.clearColours.get(index);
-			defer(this.mainSide.get(index), colour);
-			defer(this.altSide.get(index), colour);
+				Vector4fc colour = this.fogCleared && index == FOG_TARGET
+						? fog
+						: this.clearColours.get(index);
+				defer(this.mainSide[index], colour);
+				defer(this.altSide[index], colour);
+			}
 		}
 
 		// Last, so a throw above leaves both flags standing. Written off at the top, an upload that
 		// threw halfway left the pack sampling whatever the driver had put in a texture nobody had
 		// written, for the rest of the session and without a line to say so.
 		//
-		// The written part is done by the time this line runs and is written off here. The record
-		// has only just been made, so it is owed from here until the check at the top of the next
-		// round finds the books clear.
-		this.fullDeferOwed = full;
+		// When clearedAllNow ran above, both halves of every target were already cleared on the
+		// GPU, so nothing needs to be deferred again or carried forward in fullDeferOwed.
+		this.fullDeferOwed = !clearedAllNow && full;
 		this.clearOwed = false;
 	}
 
@@ -690,11 +697,11 @@ final class ColorTargets {
 
 		List<Pending> pending = new ArrayList<>();
 		collectPending(this.coverage, pending);
-		for (TargetSurface surface : this.mainSide.values()) {
+		for (TargetSurface surface : this.mainSide) {
 			collectPending(surface, pending);
 		}
 
-		for (TargetSurface surface : this.altSide.values()) {
+		for (TargetSurface surface : this.altSide) {
 			collectPending(surface, pending);
 		}
 
@@ -803,9 +810,11 @@ final class ColorTargets {
 	 * harness reads it under that name.
 	 */
 	void copyBack(CommandEncoder encoder, List<Integer> targets) {
+		List<GpuTexture> sources = new ArrayList<>(targets.size());
+		List<GpuTexture> destinations = new ArrayList<>(targets.size());
 		for (int index : targets) {
-			TargetSurface alt = this.altSide.get(index);
-			TargetSurface main = this.mainSide.get(index);
+			TargetSurface alt = this.altSide[index];
+			TargetSurface main = this.mainSide[index];
 			if (alt == null || main == null) {
 				note("nothing to copy back for " + TargetName.canonical(index) + ": the plan asks "
 						+ "for it and only one half of it exists");
@@ -820,9 +829,12 @@ final class ColorTargets {
 				// result is overwritten before that pass can read it. A compute dispatched ahead of
 				// that refill samples the frame before's levels over this frame's nought, which is
 				// what Iris hands it too, its copy being level nought as well.
-				encoder.copyTextureToTexture(from, to, 0, 0, 0, 0, 0, main.width(), main.height());
+				sources.add(from);
+				destinations.add(to);
 			}
 		}
+
+		BatchTransfers.copyAll(encoder, sources, destinations);
 	}
 
 	/**
@@ -934,7 +946,8 @@ final class ColorTargets {
 	 * directives again: asked per colour sampler of every pass of every frame.
 	 */
 	FilterMode filter(int index) {
-		return this.filters.getOrDefault(index, FilterMode.NEAREST);
+		FilterMode mode = index >= 0 && index < this.filters.length ? this.filters[index] : null;
+		return mode != null ? mode : FilterMode.NEAREST;
 	}
 
 	/**
@@ -1007,12 +1020,16 @@ final class ColorTargets {
 
 	private long sum(ToLongFunction<TargetSurface> cost) {
 		long total = 0L;
-		for (TargetSurface surface : this.mainSide.values()) {
-			total += cost.applyAsLong(surface);
+		for (TargetSurface surface : this.mainSide) {
+			if (surface != null) {
+				total += cost.applyAsLong(surface);
+			}
 		}
 
-		for (TargetSurface surface : this.altSide.values()) {
-			total += cost.applyAsLong(surface);
+		for (TargetSurface surface : this.altSide) {
+			if (surface != null) {
+				total += cost.applyAsLong(surface);
+			}
 		}
 
 		return total;
@@ -1036,10 +1053,10 @@ final class ColorTargets {
 	}
 
 	void release() {
-		this.mainSide.values().forEach(TargetSurface::close);
-		this.altSide.values().forEach(TargetSurface::close);
-		this.mainSide.clear();
-		this.altSide.clear();
+		for (int i = 0; i < this.mainSide.length; i++) {
+			this.mainSide[i] = release(this.mainSide[i]);
+			this.altSide[i] = release(this.altSide[i]);
+		}
 
 		this.packSurfaces.values().forEach(TargetSurface::close);
 		this.packSurfaces.clear();
@@ -1087,13 +1104,13 @@ final class ColorTargets {
 		this.unwritten = new TargetSurface("Vitrail unwritten mask", COVERAGE_FORMAT, false, 1, 1);
 
 		if (this.noiseImage != null) {
-			this.noise = new TargetSurface("Vitrail noise", CONSTANT_FORMAT, false,
+			this.noise = TargetSurface.sampledOnly("Vitrail noise", CONSTANT_FORMAT,
 					this.noiseImage.width(), this.noiseImage.height());
 			Vitrail.logger().info("noisetex is the pack's own image, {}x{}",
 					this.noiseImage.width(), this.noiseImage.height());
 		} else {
 			int resolution = this.noiseResolution;
-			this.noise = new TargetSurface("Vitrail noise", CONSTANT_FORMAT, false, resolution,
+			this.noise = TargetSurface.sampledOnly("Vitrail noise", CONSTANT_FORMAT, resolution,
 					resolution);
 			Vitrail.logger().info("noisetex is the generated field at {}x{}", resolution, resolution);
 		}
@@ -1160,8 +1177,8 @@ final class ColorTargets {
 			// lookup table is not worth taking the pack down for, and a sampler with nothing behind
 			// it already reads black.
 			try {
-				this.packSurfaces.put(image, new TargetSurface(
-						"Vitrail " + image.texture().sampler(), image.format(), false, image.width(),
+				this.packSurfaces.put(image, TargetSurface.sampledOnly(
+						"Vitrail " + image.texture().sampler(), image.format(), image.width(),
 						image.height()));
 			} catch (GpuDeviceLossException e) {
 				throw e;
@@ -1300,15 +1317,18 @@ final class ColorTargets {
 
 	/** One image into one surface, whole, at level nought. Outside any render pass, like the clears. */
 	private static void upload(CommandEncoder encoder, TargetSurface surface, byte[] pixels) {
-		ByteBuffer data = ByteBuffer.allocateDirect(pixels.length).order(ByteOrder.nativeOrder());
-		data.put(pixels).flip();
-
-		encoder.writeToTexture(surface.texture(), data, 0, 0, 0, 0, surface.width(),
-				surface.height());
+		ByteBuffer data = MemoryUtil.memAlloc(pixels.length);
+		try {
+			data.put(pixels).flip();
+			encoder.writeToTexture(surface.texture(), data, 0, 0, 0, 0, surface.width(),
+					surface.height());
+		} finally {
+			MemoryUtil.memFree(data);
+		}
 	}
 
-	private boolean ensureSide(Map<Integer, TargetSurface> side, int index, int width, int height, String suffix) {
-		TargetSurface surface = side.get(index);
+	private boolean ensureSide(TargetSurface[] side, int index, int width, int height, String suffix) {
+		TargetSurface surface = side[index];
 		if (surface != null && surface.width() == width && surface.height() == height) {
 			return false;
 		}
@@ -1333,8 +1353,8 @@ final class ColorTargets {
 					format, width, height, TargetSurface.levelsFor(mipped, width, height),
 					directives.format(index).declared(), directives.formatSource(index),
 					storage ? ", writable as a storage image" : "");
-			side.put(index, new TargetSurface("Vitrail " + name, format, mipped, storage, width,
-					height));
+			side[index] = new TargetSurface("Vitrail " + name, format, mipped, storage, width,
+					height);
 		} else {
 			surface.resize(width, height);
 		}
@@ -1359,7 +1379,8 @@ final class ColorTargets {
 
 		this.announcedMegabytes = total;
 		Vitrail.logger().info("Colour targets of {} sized for {}x{}: {} targets, {} MiB",
-				this.plan.packName(), this.screenWidth, this.screenHeight, this.mainSide.size(),
+				this.plan.packName(), this.screenWidth, this.screenHeight,
+				(int) Arrays.stream(this.mainSide).filter(surface -> surface != null).count(),
 				megabytes(bytes));
 
 		// Named and not counted. Which targets take part in the ping pong is the one thing a wrong
@@ -1394,10 +1415,14 @@ final class ColorTargets {
 	}
 
 	private TargetSurface target(int index, TargetSchedule.Side side) {
+		if (index < 0 || index >= this.mainSide.length) {
+			return null;
+		}
+
 		// A target nothing flips has one texture, and a schedule asking for its other side is
 		// asking for the only one there is.
 		if (side == TargetSchedule.Side.ALT) {
-			TargetSurface alt = this.altSide.get(index);
+			TargetSurface alt = this.altSide[index];
 			if (alt != null) {
 				return alt;
 			}
@@ -1413,7 +1438,7 @@ final class ColorTargets {
 			}
 		}
 
-		return this.mainSide.get(index);
+		return this.mainSide[index];
 	}
 
 	private void note(String text) {
@@ -1443,10 +1468,12 @@ final class ColorTargets {
 	 * into a load-op, and once per reallocation for both halves of every target, where the load-op
 	 * the round records may never be paid.
 	 */
-	private static void clear(CommandEncoder encoder, TargetSurface surface, Vector4fc colour) {
+	private static void collectClear(List<GpuTexture> textures, List<Vector4fc> colours,
+			TargetSurface surface, Vector4fc colour) {
 		GpuTexture texture = surface == null ? null : surface.texture();
 		if (texture != null) {
-			encoder.clearColorTexture(texture, colour);
+			textures.add(texture);
+			colours.add(colour);
 		}
 	}
 

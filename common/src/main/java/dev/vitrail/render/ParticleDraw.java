@@ -300,6 +300,12 @@ public final class ParticleDraw extends FamilyDraw {
 		}
 	}
 
+	/** Fast guard for {@code RenderPassMixin}: true only while {@code pass} is the active particle pass. */
+	public static boolean active(RenderPass pass) {
+		ParticleDraw draw = PackChain.particles();
+		return draw != null && draw.drawing != null && draw.bound != null && pass == draw.pass;
+	}
+
 	/**
 	 * The pipeline one draw of the group is really recorded with, whoever asked for it.
 	 * <p>

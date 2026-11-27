@@ -223,6 +223,12 @@ public final class FrameState implements WorldState {
 	private int heldBlockLight;
 	private int heldBlockLight2;
 
+	private final BlockPos.MutableBlockPos eyeBlockPos = new BlockPos.MutableBlockPos();
+	private boolean biomeCached;
+	private int lastBiomeX;
+	private int lastBiomeY;
+	private int lastBiomeZ;
+
 	// engine
 	private int atlasWidth;
 	private int atlasHeight;
@@ -404,6 +410,7 @@ public final class FrameState implements WorldState {
 		this.lightningTick = Long.MIN_VALUE;
 		this.lightningBoltPosition.zero();
 		this.biomeHolder = null;
+		this.biomeCached = false;
 	}
 
 	/**
@@ -662,9 +669,9 @@ public final class FrameState implements WorldState {
 
 			// At the block the eyes are in, which is not the block the feet are in and is the
 			// whole reason a pack can tell that the player's head is above the water.
-			BlockPos eyeBlock = BlockPos.containing(eye.x, cameraEntity.getEyeY(), eye.z);
-			this.eyeBrightnessBlock = level.getBrightness(LightLayer.BLOCK, eyeBlock) * 16;
-			this.eyeBrightnessSky = level.getBrightness(LightLayer.SKY, eyeBlock) * 16;
+			this.eyeBlockPos.set(Mth.floor(eye.x), Mth.floor(cameraEntity.getEyeY()), Mth.floor(eye.z));
+			this.eyeBrightnessBlock = level.getBrightness(LightLayer.BLOCK, this.eyeBlockPos) * 16;
+			this.eyeBrightnessSky = level.getBrightness(LightLayer.SKY, this.eyeBlockPos) * 16;
 		}
 
 		if (cameraEntity instanceof LivingEntity living) {
@@ -1088,6 +1095,17 @@ public final class FrameState implements WorldState {
 		// At the player's block and not the camera's. They are different in third person, and very
 		// different when the camera has backed through a wall.
 		BlockPos position = player.blockPosition();
+		int x = position.getX();
+		int y = position.getY();
+		int z = position.getZ();
+		if (this.biomeCached && x == this.lastBiomeX && y == this.lastBiomeY && z == this.lastBiomeZ) {
+			return;
+		}
+
+		this.biomeCached = true;
+		this.lastBiomeX = x;
+		this.lastBiomeY = y;
+		this.lastBiomeZ = z;
 		Holder<Biome> holder = level.getBiome(position);
 		// The number and the category are properties of the biome, and the registry hands the
 		// same holder back for it frame after frame: the sixteen tag tests of the category and

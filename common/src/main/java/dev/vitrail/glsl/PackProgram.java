@@ -555,19 +555,15 @@ public final class PackProgram {
 	 */
 	public static Optional<Compute> loadCompute(OpenedPack pack, String path) throws IOException {
 		ShaderPackSource source = pack.source();
-		OptionIndex options = pack.options();
-		ShaderProperties properties = pack.properties();
-		SettingSet settings = pack.settings();
-		IncludeExpander expander = new IncludeExpander(source, settings);
 		Optional<Path> file = source.file(path + "." + ProgramStage.COMPUTE.extension());
 		if (file.isEmpty()) {
 			return Optional.empty();
 		}
 
-		ExpandedUnit unit = expander.expand(file.get());
-		TargetPlan targets = TargetPlan.build(source, options, settings, properties,
-				dimensionOf(path));
-		PackTextures textures = textures(source, properties, options, settings);
+		Reading reading = reading(pack, dimensionOf(path));
+		ExpandedUnit unit = reading.expander().expand(file.get());
+		TargetPlan targets = reading.targets();
+		PackTextures textures = reading.textures();
 		Map<ProgramStage, ExpandedUnit> units = new LinkedHashMap<>();
 		units.put(ProgramStage.COMPUTE, unit);
 		ProgramTranslator.TranslatedProgram program = ProgramTranslator.translate(units,
@@ -845,6 +841,14 @@ public final class PackProgram {
 	private record ReadingKey(SettingSet settings, String place) {
 	}
 
+	/** Cache key for {@link PackTextures} on one {@link ShaderPackSource} opening. */
+	private record TexturesKey(SettingSet settings) {
+	}
+
+	/** Cache key for an unfiltered {@link TargetPlan} on one {@link ShaderPackSource} opening. */
+	private record TargetPlanKey(SettingSet settings, String place) {
+	}
+
 	/**
 	 * What decides which elements a vertex stage reads: the unit, the mesh contract, the program
 	 * name and the volumes behind its samplers. The alpha test and the coverage mask are left out
@@ -867,13 +871,23 @@ public final class PackProgram {
 				() -> ProgramTranslator.reads(vertex, inputs, alphaTest, coverage, program, volumes));
 	}
 
+	private static PackTextures cachedTextures(OpenedPack pack) throws IOException {
+		return pack.source().derived(new TexturesKey(pack.settings()),
+				() -> textures(pack.source(), pack.properties(), pack.options(), pack.settings()));
+	}
+
+	private static TargetPlan cachedTargetPlan(OpenedPack pack, String place) throws IOException {
+		return pack.source().derived(new TargetPlanKey(pack.settings(), place),
+				() -> TargetPlan.build(pack.source(), pack.options(), pack.settings(),
+						pack.properties(), place));
+	}
+
 	private static Reading reading(OpenedPack pack, String place) throws IOException {
 		ShaderPackSource source = pack.source();
 		return source.derived(new ReadingKey(pack.settings(), place), () -> {
 			IncludeExpander expander = new IncludeExpander(source, pack.settings());
-			TargetPlan targets = TargetPlan.build(source, pack.options(), pack.settings(),
-					pack.properties(), place);
-			PackTextures textures = textures(source, pack.properties(), pack.options(), pack.settings());
+			TargetPlan targets = cachedTargetPlan(pack, place);
+			PackTextures textures = cachedTextures(pack);
 			DimensionSet dimensions = source.derived(DimensionSet.class,
 					() -> DimensionSet.discover(source));
 			ProgramResolver resolver = ProgramResolver.resolve(
@@ -999,15 +1013,26 @@ public final class PackProgram {
 
 		List<String> carried = SodiumVertex.carried(reads);
 		Map<TerrainPass, Loaded> loaded = new LinkedHashMap<>();
-		for (Map.Entry<TerrainPass, Served> entry : served.entrySet()) {
-			TerrainPass pass = entry.getKey();
-			Served one = entry.getValue();
+		List<Map.Entry<TerrainPass, Served>> entries = List.copyOf(served.entrySet());
+		Map<String, VolumeAtlas> volumes = textures.volumes();
+		List<ProgramTranslator.TranslatedProgram> programs = entries.size() > 1
+				? entries.parallelStream()
+						.map(entry -> ProgramTranslator.translate(entry.getValue().units(), inputs,
+								carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+								entry.getKey().program(), volumes))
+						.toList()
+				: entries.stream()
+						.map(entry -> ProgramTranslator.translate(entry.getValue().units(), inputs,
+								carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+								entry.getKey().program(), volumes))
+						.toList();
+		for (int i = 0; i < entries.size(); i++) {
+			TerrainPass pass = entries.get(i).getKey();
+			Served one = entries.get(i).getValue();
 			// The pass's own program and not the file that serves it, for the reason the alpha
 			// test is taken that way: what the engine supplies belongs to what is being drawn.
-			loaded.put(pass, bind(source.packName(), one.path(),
-					ProgramTranslator.translate(one.units(), inputs, carried, one.alphaTest(),
-							pass.covers(), pass.program(), textures.volumes()),
-					targets, one.alphaTest(), textures));
+			loaded.put(pass, bind(source.packName(), one.path(), programs.get(i), targets,
+					one.alphaTest(), textures));
 		}
 
 		return new Terrain(loaded, carried);
@@ -1550,7 +1575,9 @@ public final class PackProgram {
 		SettingSet settings = pack.settings();
 		IncludeExpander expander = new IncludeExpander(source, settings);
 
-		TargetPlan targets = TargetPlan.build(source, options, settings, properties, dimension, filter);
+		TargetPlan targets = filter.equals(ChainFilter.ALL)
+				? cachedTargetPlan(pack, dimension)
+				: TargetPlan.build(source, options, settings, properties, dimension, filter);
 		String place = targets.place();
 
 		// Asked before anything is expanded, as the refusal it used to be was: a place with no
@@ -1570,12 +1597,15 @@ public final class PackProgram {
 			place = targets.place();
 		}
 
-		PackTextures textures = textures(source, properties, options, settings);
+		PackTextures textures = cachedTextures(pack);
 
 		// Inside the same opening as everything else, for the reason the other readings give: a
 		// zip closed behind us invalidates every path taken from it.
 		SourceMentions mentions = SourceMentions.of(source, SETTLED_EARLY);
-		Map<String, ProgramTranslator.TranslatedProgram> translated = new LinkedHashMap<>();
+		record ExpandedProgram(String name, String path, Map<ProgramStage, ExpandedUnit> units) {
+		}
+
+		List<ExpandedProgram> expanded = new ArrayList<>(targets.running().size());
 		for (String name : targets.running()) {
 			String path = pathOf(place, name);
 			Map<ProgramStage, ExpandedUnit> units = read(source, expander, path);
@@ -1584,7 +1614,20 @@ public final class PackProgram {
 						+ " does not serve both of its stages");
 			}
 
-			translated.put(name, translate(path, units, textures.volumes()));
+			expanded.add(new ExpandedProgram(name, path, units));
+		}
+
+		Map<String, VolumeAtlas> volumes = textures.volumes();
+		List<ProgramTranslator.TranslatedProgram> translatedList = expanded.size() > 1
+				? expanded.parallelStream()
+						.map(one -> translate(one.path(), one.units(), volumes))
+						.toList()
+				: expanded.stream()
+						.map(one -> translate(one.path(), one.units(), volumes))
+						.toList();
+		Map<String, ProgramTranslator.TranslatedProgram> translated = new LinkedHashMap<>();
+		for (int i = 0; i < expanded.size(); i++) {
+			translated.put(expanded.get(i).name(), translatedList.get(i));
 		}
 
 		Map<String, Refusal> refused =
@@ -1600,8 +1643,10 @@ public final class PackProgram {
 					filter.without(refused.keySet()));
 		}
 
-		DimensionSet dimensions = DimensionSet.discover(source);
-		ProgramSet programs = ProgramSet.enumerate(source, dimensions);
+		DimensionSet dimensions = source.derived(DimensionSet.class,
+				() -> DimensionSet.discover(source));
+		ProgramSet programs = source.derived(ProgramSet.class,
+				() -> ProgramSet.enumerate(source, dimensions));
 		ChainPlan chain = ChainPlan.of(targets, ProgramResolver.resolve(programs, dimensions,
 				properties.switchedOff(settings.globalDefines(options), options)),
 				refusals, families);

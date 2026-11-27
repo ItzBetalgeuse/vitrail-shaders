@@ -976,24 +976,38 @@ public final class TargetPlan {
 		boolean commented = false;
 
 		for (int line = 0; line < lines.size(); line++) {
+			String text = lines.get(line);
 			boolean opened = commented;
-			commented = BlockComments.openAfter(lines.get(line), commented);
+			if (commented ? text.indexOf('*') >= 0 : text.indexOf('/') >= 0) {
+				commented = BlockComments.openAfter(text, commented);
+			}
 			if (opened || !unit.isLive(line)) {
 				continue;
 			}
 
-			Matcher alias = NAME_ALIAS.matcher(lines.get(line));
-			if (alias.matches()) {
-				aliases.put(alias.group(1), alias.group(2));
-				continue;
-			}
-			Matcher undefinition = NAME_UNDEF.matcher(lines.get(line));
-			if (undefinition.matches()) {
-				aliases.remove(undefinition.group(1));
+			char first = firstNonWhitespace(text);
+			if (first == 0) {
 				continue;
 			}
 
-			Matcher matcher = pattern.matcher(lines.get(line));
+			if (first == '#') {
+				Matcher alias = NAME_ALIAS.matcher(text);
+				if (alias.matches()) {
+					aliases.put(alias.group(1), alias.group(2));
+					continue;
+				}
+				Matcher undefinition = NAME_UNDEF.matcher(text);
+				if (undefinition.matches()) {
+					aliases.remove(undefinition.group(1));
+				}
+				continue;
+			}
+
+			if (text.indexOf("uniform") < 0 || text.indexOf(';') < 0) {
+				continue;
+			}
+
+			Matcher matcher = pattern.matcher(text);
 			if (!matcher.matches()) {
 				continue;
 			}
@@ -1023,6 +1037,18 @@ public final class TargetPlan {
 		}
 
 		return names;
+	}
+
+	private static char firstNonWhitespace(String line) {
+		int length = line.length();
+		for (int i = 0; i < length; i++) {
+			char c = line.charAt(i);
+			if (!Character.isWhitespace(c)) {
+				return c;
+			}
+		}
+
+		return 0;
 	}
 
 	public String packName() {

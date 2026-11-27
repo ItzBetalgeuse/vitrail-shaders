@@ -28,7 +28,15 @@ public final class SodiumApi {
 	/** Whether the refusal below has been said, so that it is said once a session. */
 	private static boolean refusalSaid;
 
+	/** Whether {@code prepareChunkRendering} has already run for the current shadow stage. */
+	private static boolean shadowPrepared;
+
 	private SodiumApi() {
+	}
+
+	/** Resets per-stage shadow chunk preparation tracking before the shadow stage draws terrain. */
+	public static void beginShadowStage() {
+		shadowPrepared = false;
 	}
 
 	/**
@@ -80,7 +88,11 @@ public final class SodiumApi {
 			return;
 		}
 
-		renderer.prepareChunkRendering(matrices, camera.x, camera.y, camera.z);
+		if (!shadowPrepared) {
+			renderer.prepareChunkRendering(matrices, camera.x, camera.y, camera.z);
+			shadowPrepared = true;
+		}
+
 		try (RenderPass pass = GeometryHold.open(RenderSystem.getDevice().createCommandEncoder(),
 				descriptor)) {
 			renderer.drawChunkLayer(pass, group, matrices, camera.x, camera.y, camera.z, sampler,

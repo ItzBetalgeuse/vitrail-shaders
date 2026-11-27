@@ -25,6 +25,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -87,7 +88,7 @@ final class FamilyWarmup {
 	/**
 	 * Raised by {@link #release()} and read by the pack-load worker on both of its stages, which is
 	 * what stops a worker still working for a chain nothing will ever draw again:
-	 * {@link #warmFamily} reads it between two programs and {@link #prefetchFamily} between two
+	 * {@link #warmSlice} reads it between two programs and {@link #prefetchFamily} between two
 	 * families. Volatile for those cross-thread reads; everything else about the release stays on
 	 * the render thread.
 	 */
@@ -232,6 +233,7 @@ final class FamilyWarmup {
 
 			this.warmedAt = Util.getMillis();
 			this.familiesWarmed = true;
+			VulkanPipelineCache.flushAsync();
 			if (fanned.get()) {
 				Vitrail.logger().info("{} of {} leftover pipelines compiled ahead of their "
 						+ "first draw, {} ms of background work, translations included",
@@ -258,8 +260,9 @@ final class FamilyWarmup {
 	}
 
 	private static ThreadPoolExecutor compilePool() {
+		int workers = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 2, 6);
 		AtomicInteger names = new AtomicInteger();
-		ThreadPoolExecutor pool = new ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS,
+		ThreadPoolExecutor pool = new ThreadPoolExecutor(workers, workers, 30L, TimeUnit.SECONDS,
 				new LinkedBlockingQueue<>(), runnable -> {
 					Thread thread = new Thread(runnable,
 							"Vitrail compile worker " + names.incrementAndGet());
@@ -317,15 +320,25 @@ final class FamilyWarmup {
 			programs = List.copyOf(familyPrograms(family));
 		}
 
+		if (programs.isEmpty()) {
+			return;
+		}
+
 		// The plate grows before the task that will empty it exists, so the corner's count can
 		// only ever run behind the truth, never past it.
 		this.warmTotal.addAndGet(programs.size());
-		compiles.add(CompletableFuture.runAsync(
-				() -> warmFamily(programs, device), COMPILE_POOL));
+		// Work-stealing across compile workers: large families (such as entities with 100+
+		// pipelines) no longer serialise onto a single thread while other workers sit idle.
+		int tasks = Math.min(programs.size(), COMPILE_POOL.getCorePoolSize());
+		AtomicInteger cursor = new AtomicInteger();
+		for (int task = 0; task < tasks; task++) {
+			compiles.add(CompletableFuture.runAsync(
+					() -> warmSlice(programs, cursor, device), COMPILE_POOL));
+		}
 	}
 
 	/**
-	 * Compiles every program one family read, with a compiler of this task's own: the device's
+	 * Compiles programs claimed from {@code cursor} with one compiler per worker task: the device's
 	 * precompile keeps its results in maps only the render thread may touch, so each pipeline is
 	 * built through the same public steps instead and {@code GeometryProgram.compile} hands the
 	 * finished object to the cache on the render thread. {@code GeometryProgram.warmAhead} says
@@ -333,15 +346,20 @@ final class FamilyWarmup {
 	 * {@code vitrail/keep-first-draw-compiles} beside the pack keeps the old first-draw path for
 	 * a measurement, the way {@code keep-redone-work} does.
 	 */
-	private void warmFamily(List<DumpedProgram> programs, GpuDevice device) {
+	private void warmSlice(List<DumpedProgram> programs, AtomicInteger cursor, GpuDevice device) {
 		try (AheadCompiler compiler = AheadCompiler.open(device)) {
-			for (DumpedProgram program : programs) {
+			while (true) {
 				if (this.released || PackChain.stopped()) {
 					return;
 				}
 
+				int index = cursor.getAndIncrement();
+				if (index >= programs.size()) {
+					return;
+				}
+
 				this.warmWalked.incrementAndGet();
-				if (program.warmAhead(compiler)) {
+				if (programs.get(index).warmAhead(compiler)) {
 					this.warmServed.incrementAndGet();
 				}
 			}
@@ -351,7 +369,7 @@ final class FamilyWarmup {
 	/**
 	 * One family read ahead, and the translation half of what {@link #released} stops.
 	 * <p>
-	 * {@link #warmFamily} read that flag between two programs and this did not, so a chain nothing
+	 * {@link #warmSlice} read that flag between two programs and this did not, so a chain nothing
 	 * would ever draw again went on translating its remaining families. That is wasted work, and it
 	 * is also the one thing that writes to state no chain owns: every {@code PackProgram.load}
 	 * reinstalls the {@code bufferObject} lines of the pack it is reading and the translator files
@@ -381,6 +399,59 @@ final class FamilyWarmup {
 		return index >= 0 && index < this.families.size()
 				? this.families.get(index).programs()
 				: List.of();
+	}
+
+	/**
+	 * Compiles the blocking critical-path pipelines (composite passes + terrain programs) in
+	 * parallel on {@link #COMPILE_POOL}, walking backwards from the tail while the render thread
+	 * adopts from the head to avoid duplicating work on pass 0.
+	 */
+	static void warmCritical(GpuDevice device, List<PackPass> passes,
+			Collection<? extends DumpedProgram> terrain, BooleanSupplier cancelled) {
+		if (!AheadCompiler.available(device)) {
+			return;
+		}
+
+		List<PackPass> passList = passes == null ? List.of() : List.copyOf(passes);
+		List<DumpedProgram> terrainList = terrain == null ? List.of() : List.copyOf(terrain);
+		int passCount = passList.size();
+		int total = passCount + terrainList.size();
+		if (total <= 1) {
+			return;
+		}
+
+		int tasks = Math.min(total - 1, COMPILE_POOL.getCorePoolSize());
+		AtomicInteger cursor = new AtomicInteger();
+		List<CompletableFuture<Void>> futures = new ArrayList<>(tasks);
+		for (int task = 0; task < tasks; task++) {
+			futures.add(CompletableFuture.runAsync(() -> {
+				try (AheadCompiler compiler = AheadCompiler.open(device)) {
+					while (true) {
+						if (cancelled.getAsBoolean() || PackChain.stopped()) {
+							return;
+						}
+
+						int step = cursor.getAndIncrement();
+						int index = total - 1 - step;
+						// Leave index 0 for the render thread, which always compiles pass 0 first.
+						if (index <= 0) {
+							return;
+						}
+
+						if (index < passCount) {
+							passList.get(index).warmAhead(compiler);
+						} else {
+							terrainList.get(index - passCount).warmAhead(compiler);
+						}
+					}
+				}
+			}, COMPILE_POOL));
+		}
+
+		CompletableFuture<Void> all = CompletableFuture.allOf(
+				futures.toArray(new CompletableFuture<?>[0]));
+		WARMUPS.add(all);
+		all.whenComplete((unused, e) -> WARMUPS.remove(all));
 	}
 
 	/**

@@ -19,6 +19,7 @@ import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.FirstPersonHandsAndItemsRenderState;
 import net.minecraft.client.renderer.state.level.PlayerRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.ARGB;
@@ -26,13 +27,17 @@ import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 import org.joml.Vector3fc;
+import org.joml.Vector4f;
+import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -54,11 +59,19 @@ import java.util.function.Supplier;
  */
 public final class GameRender {
 
+	private static final Vector4fc TRANSPARENT = new Vector4f(0.0F, 0.0F, 0.0F, 0.0F);
+
 	/** The image the game's translucent features are sent to while they are redirected. */
 	private static @Nullable GpuTextureView featuresColour;
 
 	/** The depth they are tested against meanwhile, the world's. */
 	private static @Nullable GpuTextureView featuresDepth;
+
+	/** Whether any draw actually opened a render pass on the redirected feature layer this frame. */
+	private static boolean featuresTouched;
+
+	/** Whether the first render pass opened on the feature layer owes a transparent load-op clear. */
+	private static boolean featuresClearPending;
 
 	private GameRender() {
 	}
@@ -78,18 +91,54 @@ public final class GameRender {
 	}
 
 	/**
+	 * Whether the feature layer is cleared via load-op on its first lazy render pass rather than
+	 * through a standalone {@code clearColorTexture} at the start of the window.
+	 */
+	public static boolean clearsFeaturesOnOpen() {
+		return true;
+	}
+
+	/**
 	 * Sends the game's translucent features into these two images until
 	 * {@link #endFeatureRedirect()}.
 	 */
 	public static void redirectFeatures(GpuTextureView colour, GpuTextureView depth) {
 		featuresColour = colour;
 		featuresDepth = depth;
+		featuresTouched = false;
+		featuresClearPending = true;
 	}
 
-	/** Puts the game's draws back on the targets they name. Safe where nothing was redirected. */
-	public static void endFeatureRedirect() {
+	/**
+	 * Returns the load-op clear owed by the redirected feature layer when {@code target} is that
+	 * layer, and marks the layer as touched so {@link #endFeatureRedirect()} knows to compose it.
+	 */
+	public static Optional<Vector4fc> takeFeaturesClear(GpuTextureView target) {
+		if (target == null || target != featuresColour) {
+			return Optional.empty();
+		}
+
+		featuresTouched = true;
+		if (featuresClearPending) {
+			featuresClearPending = false;
+			return Optional.of(TRANSPARENT);
+		}
+
+		return Optional.empty();
+	}
+
+	/**
+	 * Puts the game's draws back on the targets they name. Safe where nothing was redirected.
+	 *
+	 * @return whether any draw actually wrote to the feature layer during the redirect window
+	 */
+	public static boolean endFeatureRedirect() {
+		boolean touched = featuresTouched;
 		featuresColour = null;
 		featuresDepth = null;
+		featuresTouched = false;
+		featuresClearPending = false;
+		return touched;
 	}
 
 	/**
@@ -97,9 +146,8 @@ public final class GameRender {
 	 * where none does and the phase keeps the pass it was handed. The caller closes it once the phase
 	 * is drawn.
 	 * <p>
-	 * A {@link LevelPass} and not a plain pass, for the reason {@link #renderAllFeatures} gives: the
-	 * entity door records a run of draws the pack serves into a pass of its own, and this one has to
-	 * step aside for it. Nothing is emptied, the layer having been emptied where it was opened.
+	 * Opened lazily via {@link LevelPass#openLazy} so frames where every translucent feature is
+	 * served by Vitrail pay zero render passes, zero clears, and zero full-screen composition.
 	 */
 	public static @Nullable RenderPass featuresPass() {
 		GpuTextureView colour = featuresColour;
@@ -110,13 +158,8 @@ public final class GameRender {
 
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 		Supplier<String> label = () -> "Vitrail translucent features";
-		RenderPass pass = LevelPass.open(encoder.createRenderPass(label, colour, Optional.empty(),
-				depth, OptionalDouble.empty()), colour, depth,
-				() -> encoder.createRenderPass(label, colour, Optional.empty(), depth,
-						OptionalDouble.empty()));
-		RenderSystem.bindDefaultUniforms(pass);
-
-		return pass;
+		return LevelPass.openLazy(colour, depth, () -> encoder.createRenderPass(label, colour,
+				takeFeaturesClear(colour), depth, OptionalDouble.empty()));
 	}
 
 	/**
@@ -189,13 +232,25 @@ public final class GameRender {
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 
 		try (FeatureRenderDispatcher.PreparedFrame frame = dispatcher.prepareFrame(submits);
-				RenderPass pass = LevelPass.open(encoder.createRenderPass(label, colour,
-						Optional.empty(), depth, OptionalDouble.empty()), colour, depth,
+				RenderPass pass = LevelPass.openLazy(colour, depth,
 						() -> encoder.createRenderPass(label, colour, Optional.empty(), depth,
 								OptionalDouble.empty()))) {
-			RenderSystem.bindDefaultUniforms(pass);
 			FeatureRenderDispatcher.renderAllFeatures(pass, frame);
 		}
+	}
+
+	/**
+	 * Whether either extracted first-person hand item satisfies {@code test}, letting
+	 * {@link HandDraw} skip the translucent hand pass entirely when neither hand holds one.
+	 */
+	public static boolean hasTranslucentHand(GameRenderer gameRenderer, Predicate<ItemStack> test) {
+		PlayerRenderState state = gameRenderer.gameRenderState().levelRenderState.playerRenderState;
+		if (!state.hasPlayer) {
+			return false;
+		}
+
+		FirstPersonHandsAndItemsRenderState hands = state.firstPersonHandsAndItems;
+		return test.test(hands.mainHandItem) || test.test(hands.offHandItem);
 	}
 
 	/**

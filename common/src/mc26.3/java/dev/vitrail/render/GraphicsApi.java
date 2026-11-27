@@ -90,14 +90,11 @@ public final class GraphicsApi {
 	private static final Map<Object, RenderPipeline> DESCRIBED = new ConcurrentHashMap<>();
 
 	/**
-	 * The description each compiled pipeline was compiled from, by the compiled object, for the
-	 * game's pipelines as well as this engine's. 26.2 set a pipeline on a pass by its description;
-	 * 26.3 sets the compiled object, so the hooks on a pass that asked which pipeline it was, the
-	 * particle swap among them, ask this instead. The compiled objects are records, whose equality
-	 * would compare every component, so they are keyed by identity through {@link Same}. The game's
-	 * entries are dropped where the game drops its cache, in {@link #purge}.
+	 * The description each compiled pipeline was compiled from, keyed by its identity-compared
+	 * backend pipeline when it is a {@link FrontendRenderPipeline} (avoiding per-lookup wrapper
+	 * allocations) and by {@link Same} otherwise. The game's entries are dropped in {@link #purge}.
 	 */
-	private static final Map<Same, RenderPipeline> SOURCES = new ConcurrentHashMap<>();
+	private static final Map<Object, RenderPipeline> SOURCES = new ConcurrentHashMap<>();
 
 	/**
 	 * The bytes Sodium pushes at every draw of a chunk layer, its region offset, which its own chunk
@@ -240,12 +237,18 @@ public final class GraphicsApi {
 		return backend == null ? null : DESCRIBED.get(backend);
 	}
 
+	private static Object sourceKey(CompiledRenderPipeline compiled) {
+		return compiled instanceof FrontendRenderPipeline front
+				? front.backendRenderPipeline()
+				: new Same(compiled);
+	}
+
 	private static void describe(RenderPipeline pipeline, @Nullable CompiledRenderPipeline compiled) {
 		if (compiled instanceof FrontendRenderPipeline front) {
-			DESCRIBED.put(front.backendRenderPipeline(), pipeline);
-		}
-
-		if (compiled != null) {
+			Object backend = front.backendRenderPipeline();
+			DESCRIBED.put(backend, pipeline);
+			SOURCES.put(backend, pipeline);
+		} else if (compiled != null) {
 			SOURCES.put(new Same(compiled), pipeline);
 		}
 	}
@@ -256,14 +259,19 @@ public final class GraphicsApi {
 	 */
 	public static void noteGameCompiled(RenderPipeline pipeline,
 			@Nullable CompiledRenderPipeline compiled) {
-		if (compiled != null) {
-			SOURCES.putIfAbsent(new Same(compiled), pipeline);
+		if (compiled == null) {
+			return;
+		}
+
+		Object key = sourceKey(compiled);
+		if (SOURCES.get(key) == null) {
+			SOURCES.putIfAbsent(key, pipeline);
 		}
 	}
 
 	/** The description a compiled pipeline was compiled from, or null where nothing noted it. */
 	public static @Nullable RenderPipeline descriptionOf(@Nullable CompiledRenderPipeline compiled) {
-		return compiled == null ? null : SOURCES.get(new Same(compiled));
+		return compiled == null ? null : SOURCES.get(sourceKey(compiled));
 	}
 
 	/**
@@ -277,10 +285,10 @@ public final class GraphicsApi {
 
 	private static void undescribe(@Nullable CompiledRenderPipeline compiled) {
 		if (compiled instanceof FrontendRenderPipeline front) {
-			DESCRIBED.remove(front.backendRenderPipeline());
-		}
-
-		if (compiled != null) {
+			Object backend = front.backendRenderPipeline();
+			DESCRIBED.remove(backend);
+			SOURCES.remove(backend);
+		} else if (compiled != null) {
 			SOURCES.remove(new Same(compiled));
 		}
 	}
@@ -332,8 +340,8 @@ public final class GraphicsApi {
 
 		// The game closes every pipeline of the cache it is replacing, so what it compiled is gone;
 		// what survives in the map is what this engine still holds.
-		SOURCES.keySet().removeIf(key -> COMPILED.values().stream()
-				.noneMatch(kept -> kept.compiled() == key.held()));
+		SOURCES.keySet().removeIf(key -> !DESCRIBED.containsKey(key) && COMPILED.values().stream()
+				.noneMatch(kept -> kept.compiled() != null && sourceKey(kept.compiled()).equals(key)));
 
 		Vitrail.logger().info("Pipeline purge: {} pipelines of the pack held, {} carried over it, "
 				+ "property=vitrail.keepPackAcrossReload", ofThePack, carried);

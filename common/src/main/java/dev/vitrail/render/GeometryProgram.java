@@ -239,6 +239,15 @@ final class GeometryProgram {
 
 	private static GeometryProgram settled;
 
+	/** Frame counter and ring buffer slot of the last uniform block write, plus override flag. */
+	private int blockWrittenFrame = -1;
+	private GpuBuffer blockWrittenBuffer;
+	private boolean blockHadOverrides;
+
+	/** The draw-scoped albedo view and sampler last bound into {@link #settledIn}. */
+	private GpuTextureView settledAtlas;
+	private GpuSampler settledAtlasSampler;
+
 	/** Where one colour attachment of a world pass takes its image from. */
 	private enum Bound {
 
@@ -300,6 +309,10 @@ final class GeometryProgram {
 		 * open, three times over for one name.
 		 */
 		private final ColorTargets.PackSource source;
+
+		/** Whether this sampler reads a colour target that this pass writes, and whether a copy answers it. */
+		private boolean collides;
+		private boolean copied;
 
 		/**
 		 * Whether this map is read through the albedo's own sampler, which is every one of them but
@@ -712,6 +725,10 @@ final class GeometryProgram {
 		this.settledOnce = Arrays.stream(this.bound).filter(one -> !one.followsTheImage())
 				.toArray(Sampled[]::new);
 		this.readWhileWritten = readWhileWritten(targets);
+		for (Sampled one : this.bound) {
+			one.collides = collides(one.binding);
+			one.copied = copied(one.binding);
+		}
 
 		String vertex = loaded.program().stages().get(ProgramStage.VERTEX).text();
 		// The pass is in the name and not only the path, because two passes are usually served by
@@ -1039,10 +1056,7 @@ final class GeometryProgram {
 		// After the constants and never before them: what a name with no image is answered with is a
 		// view of one of those textures, and this is the call that settles those answers again
 		// after a release.
-		resolve();
-		Sampled unwritable = Arrays.stream(this.bound)
-				.filter(one -> one.binding.kind() == SamplerPlan.Kind.COLOUR_IMAGE && one.view == null)
-				.findFirst().orElse(null);
+		Sampled unwritable = resolve();
 		if (unwritable != null) {
 			if (!this.saidUnwritable) {
 				this.saidUnwritable = true;
@@ -1056,7 +1070,17 @@ final class GeometryProgram {
 		}
 
 		announce();
-		writeBlock();
+		boolean hasOverrides = modelView != null || bob != null || passColour != null
+				|| projection != null;
+		int frame = this.values.world().frameCounter();
+		GpuBuffer current = this.block.currentBuffer();
+		if (this.blockWrittenFrame != frame || this.blockWrittenBuffer != current
+				|| this.blockHadOverrides || hasOverrides) {
+			writeBlock();
+			this.blockWrittenFrame = frame;
+			this.blockWrittenBuffer = current;
+			this.blockHadOverrides = hasOverrides;
+		}
 
 		return this.pipeline;
 	}
@@ -1386,9 +1410,6 @@ final class GeometryProgram {
 							: "");
 		}
 
-		pass.setUniform(UNIFORM_BLOCK, blockSlice());
-		StorageBuffers.bind(pass, this.storage);
-
 		// The rest are already standing in this pass, put there by this program's own last bind into
 		// it, and writing them again would allocate a pair and put back what the map already holds.
 		// {@link #settledIn} says what can undo that and why nothing else can.
@@ -1396,13 +1417,19 @@ final class GeometryProgram {
 		settledIn = pass;
 		settled = this;
 
-		for (Sampled one : this.following) {
-			GraphicsApi.bindTexture(pass, one.name, imageView(one), imageSampler(one));
-		}
-
 		if (settle) {
+			pass.setUniform(UNIFORM_BLOCK, blockSlice());
+			StorageBuffers.bind(pass, this.storage);
 			for (Sampled one : this.settledOnce) {
 				GraphicsApi.bindTexture(pass, one.name, one.view, one.state);
+			}
+		}
+
+		if (settle || this.atlas != this.settledAtlas || this.atlasSampler != this.settledAtlasSampler) {
+			this.settledAtlas = this.atlas;
+			this.settledAtlasSampler = this.atlasSampler;
+			for (Sampled one : this.following) {
+				GraphicsApi.bindTexture(pass, one.name, imageView(one), imageSampler(one));
 			}
 		}
 	}
@@ -1426,14 +1453,17 @@ final class GeometryProgram {
 	 * {@link #imageView} and {@link #imageSampler} answer over the top of what is settled here: one
 	 * pipeline draws every mob on screen and each of them brings its own skin.
 	 */
-	private void resolve() {
+	private Sampled resolve() {
 		// Whatever this program left standing in a pass is no longer what it would write now, so the
 		// next bind writes the lot again. release() clears the same two, and not because a released
 		// program is unreachable: TerrainDraw is the one family that keeps its program map across a
 		// release, so its static bind can reach a program that has never come back through here.
 		settledIn = null;
 		settled = null;
+		this.settledAtlas = null;
+		this.settledAtlasSampler = null;
 		boolean labPbr = PbrAtlases.labPbr();
+		Sampled unwritable = null;
 		for (Sampled one : this.bound) {
 			one.interpolates = one.material != null && one.material.interpolates(labPbr);
 			one.view = passView(one);
@@ -1441,7 +1471,13 @@ final class GeometryProgram {
 			one.servedKnown = false;
 			one.servedFor = null;
 			one.served = null;
+			if (unwritable == null && one.binding.kind() == SamplerPlan.Kind.COLOUR_IMAGE
+					&& one.view == null) {
+				unwritable = one;
+			}
 		}
+
+		return unwritable;
 	}
 
 	/**
@@ -1581,7 +1617,7 @@ final class GeometryProgram {
 			return PackPass.sampler(one.source.repeat(), one.source.filter(), one.source.mipmaps());
 		}
 
-		return PackPass.sampler(kind, filter(name), mipmapped(name, kind));
+		return PackPass.sampler(kind, filter(name, one.binding), mipmapped(name, kind));
 	}
 
 	/**
@@ -1814,7 +1850,10 @@ final class GeometryProgram {
 
 		descriptor.withDepthAttachment(depth, this.shadow.takeDepthClear())
 				.withRenderArea(shadowArea());
-		this.shadow.flushPending(RenderSystem.getDevice().createCommandEncoder());
+		if (this.shadow.hasPendingClears()) {
+			this.shadow.flushPending(RenderSystem.getDevice().createCommandEncoder());
+		}
+
 		return descriptor.build();
 	}
 
@@ -1845,9 +1884,13 @@ final class GeometryProgram {
 		return this.shadowArea;
 	}
 
-	/** Rotates the ring buffer. Called once the frame's terrain draw has been recorded. */
+	/** Rotates the ring buffer when this program wrote to it during the frame. */
 	void rotate() {
-		if (this.block != null) {
+		boolean wrote = this.blockWrittenBuffer != null;
+		this.blockWrittenFrame = -1;
+		this.blockWrittenBuffer = null;
+		this.blockHadOverrides = false;
+		if (wrote && this.block != null) {
 			this.block.rotate();
 		}
 	}
@@ -1887,6 +1930,11 @@ final class GeometryProgram {
 		// program's, and re-clearing them once per program was about ninety of the standalone
 		// clears a reload frame paid.
 		this.constants = null;
+		this.blockWrittenFrame = -1;
+		this.blockWrittenBuffer = null;
+		this.blockHadOverrides = false;
+		this.settledAtlas = null;
+		this.settledAtlasSampler = null;
 
 		// Dropped with the textures they name rather than left standing. Nothing binds a released
 		// program before it is prepared again, and prepare settles these afresh, so this only shortens
@@ -2063,7 +2111,7 @@ final class GeometryProgram {
 		// the far plane. Black would put the whole world against the camera. PackPass answers the
 		// same way, and the two have to move together.
 		return switch (binding.kind()) {
-			case COLORTEX -> colortex(binding);
+			case COLORTEX -> colortex(one);
 			case DEPTH -> depth(sampler);
 			case SHADOW_DEPTH -> shadowDepth(binding.sampler());
 			case SHADOW_COLOUR -> shadowColour(binding.index());
@@ -2363,9 +2411,10 @@ final class GeometryProgram {
 	 * geometry program, and a name the program declares on a target it writes and never samples.
 	 * {@link #readWhileWritten} said which at the load.
 	 */
-	private GpuTextureView colortex(SamplerPlan.Binding binding) {
-		if (collides(binding)) {
-			GpuTextureView copy = copied(binding)
+	private GpuTextureView colortex(Sampled one) {
+		SamplerPlan.Binding binding = one.binding;
+		if (one.collides) {
+			GpuTextureView copy = one.copied
 					? this.targets.copies().view(binding.index(), binding.side())
 					: null;
 
@@ -2470,14 +2519,13 @@ final class GeometryProgram {
 				.depthMipmapped(this.loaded.samplers().withoutTranslucents(sampler));
 	}
 
-	private FilterMode filter(String sampler) {
+	private FilterMode filter(String sampler, SamplerPlan.Binding binding) {
 		if (LIGHTMAP.equals(sampler)) {
 			return FilterMode.LINEAR;
 		}
 
 		// A colour target is filtered as the chain filters it, LINEAR wherever the format allows it,
 		// so that a name reads the same here and one pass later.
-		SamplerPlan.Binding binding = this.loaded.samplers().binding(sampler);
 		if (binding.kind() == SamplerPlan.Kind.COLORTEX) {
 			return this.targets.filter(binding.index());
 		}

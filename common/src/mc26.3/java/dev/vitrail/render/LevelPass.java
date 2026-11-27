@@ -66,10 +66,14 @@ public final class LevelPass implements RenderPass {
 	private final Supplier<RenderPass> opener;
 	private final List<Supplier<String>> groups = new ArrayList<>();
 	private @Nullable RenderPass real;
-	private int @Nullable [] scissor;
+	private boolean hasScissor;
+	private int scissorX;
+	private int scissorY;
+	private int scissorWidth;
+	private int scissorHeight;
 	private boolean closed;
 
-	private LevelPass(@Nullable LevelPass under, RenderPass first, GpuTextureView colour,
+	private LevelPass(@Nullable LevelPass under, @Nullable RenderPass first, GpuTextureView colour,
 			@Nullable GpuTextureView depth, Supplier<RenderPass> opener) {
 		this.under = under;
 		this.real = first;
@@ -89,6 +93,18 @@ public final class LevelPass implements RenderPass {
 	public static RenderPass open(RenderPass first, GpuTextureView colour,
 			@Nullable GpuTextureView depth, Supplier<RenderPass> opener) {
 		LevelPass pass = new LevelPass(current, first, colour, depth, opener);
+		current = pass;
+		return pass;
+	}
+
+	/**
+	 * Opens a pass that defers creating the underlying Vulkan render pass until a draw or state
+	 * call actually lands on it. Avoids empty render passes and trailing framebuffer barriers when
+	 * every draw in the bracket is intercepted by Vitrail or nothing is submitted.
+	 */
+	public static RenderPass openLazy(GpuTextureView colour, @Nullable GpuTextureView depth,
+			Supplier<RenderPass> opener) {
+		LevelPass pass = new LevelPass(current, null, colour, depth, opener);
 		current = pass;
 		return pass;
 	}
@@ -158,8 +174,8 @@ public final class LevelPass implements RenderPass {
 			open.pushDebugGroup(group);
 		}
 
-		if (this.scissor != null) {
-			open.enableScissor(this.scissor[0], this.scissor[1], this.scissor[2], this.scissor[3]);
+		if (this.hasScissor) {
+			open.enableScissor(this.scissorX, this.scissorY, this.scissorWidth, this.scissorHeight);
 		}
 
 		return open;
@@ -216,13 +232,17 @@ public final class LevelPass implements RenderPass {
 
 	@Override
 	public void enableScissor(int x, int y, int width, int height) {
-		this.scissor = new int[] {x, y, width, height};
+		this.hasScissor = true;
+		this.scissorX = x;
+		this.scissorY = y;
+		this.scissorWidth = width;
+		this.scissorHeight = height;
 		real().enableScissor(x, y, width, height);
 	}
 
 	@Override
 	public void disableScissor() {
-		this.scissor = null;
+		this.hasScissor = false;
 		if (this.real != null) {
 			this.real.disableScissor();
 		}

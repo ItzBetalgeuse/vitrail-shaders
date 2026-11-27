@@ -160,20 +160,35 @@ public final class ShadowCullFrustum implements Frustum {
 	private static final Vector3f POINT = new Vector3f();
 	private static final Vector3f FRONT_NORMAL = new Vector3f();
 
-	private final float[][] planes = new float[MAX_PLANES][4];
+	private static final ShadowCullFrustum SCRATCH = new ShadowCullFrustum();
+	private static ShadowCullState lastTokenState;
+	private static String lastTokenShape;
+	private static float lastTokenBound = Float.NaN;
+	private static float lastTokenSafeZone = Float.NaN;
+	private static String lastToken = "";
+
+	private final float[] px = new float[MAX_PLANES];
+	private final float[] py = new float[MAX_PLANES];
+	private final float[] pz = new float[MAX_PLANES];
+	private final float[] pw = new float[MAX_PLANES];
 	private final boolean[] back = new boolean[6];
 	private final Vector3f light = new Vector3f();
 
 	/** Half the side of the box the safe zone keeps whatever the sweep says, or negative for none. */
-	private final float safeZone;
+	private float safeZone;
 
 	private int planeCount;
 
-	private ShadowCullFrustum(Matrix4fc camera, Vector3fc light, float safeZone) {
+	private ShadowCullFrustum() {
+	}
+
+	private ShadowCullFrustum reset(Matrix4fc camera, Vector3fc light, float safeZone) {
 		this.safeZone = safeZone;
+		this.planeCount = 0;
 		this.light.set(light);
 
 		build(camera);
+		return this;
 	}
 
 	/**
@@ -216,10 +231,10 @@ public final class ShadowCullFrustum implements Frustum {
 			frustum = AlwaysVisible.INSTANCE;
 			shape = plan.bound() < 0.0F ? "NONE" : "BOX";
 		} else if (plan.state() == ShadowCullState.SAFE_ZONE) {
-			frustum = new ShadowCullFrustum(plan.camera(), plan.light(), plan.safeZone());
+			frustum = SCRATCH.reset(plan.camera(), plan.light(), plan.safeZone());
 			shape = "SWEPT";
 		} else {
-			frustum = new ShadowCullFrustum(plan.camera(), plan.light(), -1.0F);
+			frustum = SCRATCH.reset(plan.camera(), plan.light(), -1.0F);
 			shape = "SWEPT";
 		}
 
@@ -238,15 +253,30 @@ public final class ShadowCullFrustum implements Frustum {
 
 	/** Pack state, shape, then {@code r=} bound and {@code z=} safe zone when those apply. */
 	private static String token(ShadowCullPlan plan, String shape) {
+		ShadowCullState state = plan.state();
+		float bound = plan.bound();
+		float safeZone = plan.safeZone();
+		if (state == lastTokenState && shape.equals(lastTokenShape)
+				&& Float.floatToRawIntBits(bound) == Float.floatToRawIntBits(lastTokenBound)
+				&& Float.floatToRawIntBits(safeZone) == Float.floatToRawIntBits(lastTokenSafeZone)) {
+			return lastToken;
+		}
+
 		StringBuilder line = new StringBuilder();
-		line.append(plan.state().name()).append(' ').append(shape);
-		if (plan.bound() >= 0.0F) {
-			line.append(" r=").append(num(plan.bound()));
+		line.append(state.name()).append(' ').append(shape);
+		if (bound >= 0.0F) {
+			line.append(" r=").append(num(bound));
 		}
-		if (plan.state() == ShadowCullState.SAFE_ZONE && plan.safeZone() >= 0.0F) {
-			line.append(" z=").append(num(plan.safeZone()));
+		if (state == ShadowCullState.SAFE_ZONE && safeZone >= 0.0F) {
+			line.append(" z=").append(num(safeZone));
 		}
-		return line.toString();
+		String built = line.toString();
+		lastTokenState = state;
+		lastTokenShape = shape;
+		lastTokenBound = bound;
+		lastTokenSafeZone = safeZone;
+		lastToken = built;
+		return built;
 	}
 
 	private static String num(float value) {
@@ -338,12 +368,12 @@ public final class ShadowCullFrustum implements Frustum {
 	}
 
 	private void add(float x, float y, float z, float w) {
-		float[] plane = this.planes[this.planeCount];
-		plane[0] = x;
-		plane[1] = y;
-		plane[2] = z;
-		plane[3] = w;
-		this.planeCount += 1;
+		int index = this.planeCount;
+		this.px[index] = x;
+		this.py[index] = y;
+		this.pz[index] = z;
+		this.pw[index] = w;
+		this.planeCount = index + 1;
 	}
 
 	@Override
@@ -413,13 +443,20 @@ public final class ShadowCullFrustum implements Frustum {
 	 * exactly on a plane.
 	 */
 	private boolean visible(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
-		for (int index = 0; index < this.planeCount; index++) {
-			float[] plane = this.planes[index];
-			float x = plane[0] < 0.0F ? minX : maxX;
-			float y = plane[1] < 0.0F ? minY : maxY;
-			float z = plane[2] < 0.0F ? minZ : maxZ;
+		float[] px = this.px;
+		float[] py = this.py;
+		float[] pz = this.pz;
+		float[] pw = this.pw;
+		int count = this.planeCount;
+		for (int index = 0; index < count; index++) {
+			float nx = px[index];
+			float ny = py[index];
+			float nz = pz[index];
+			float x = nx < 0.0F ? minX : maxX;
+			float y = ny < 0.0F ? minY : maxY;
+			float z = nz < 0.0F ? minZ : maxZ;
 
-			if (plane[0] * x + plane[1] * y + plane[2] * z < -plane[3]) {
+			if (nx * x + ny * y + nz * z < -pw[index]) {
 				return false;
 			}
 		}
@@ -440,21 +477,29 @@ public final class ShadowCullFrustum implements Frustum {
 	 */
 	private int corners(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
 		boolean inside = true;
+		float[] px = this.px;
+		float[] py = this.py;
+		float[] pz = this.pz;
+		float[] pw = this.pw;
+		int count = this.planeCount;
 
-		for (int index = 0; index < this.planeCount; index++) {
-			float[] plane = this.planes[index];
-			float x = plane[0] < 0.0F ? minX : maxX;
-			float y = plane[1] < 0.0F ? minY : maxY;
-			float z = plane[2] < 0.0F ? minZ : maxZ;
+		for (int index = 0; index < count; index++) {
+			float nx = px[index];
+			float ny = py[index];
+			float nz = pz[index];
+			float nw = pw[index];
+			float x = nx < 0.0F ? minX : maxX;
+			float y = ny < 0.0F ? minY : maxY;
+			float z = nz < 0.0F ? minZ : maxZ;
 
-			if (plane[0] * x + plane[1] * y + plane[2] * z < -plane[3]) {
+			if (nx * x + ny * y + nz * z < -nw) {
 				return FrustumIntersection.OUTSIDE;
 			}
 
 			if (inside) {
-				inside = plane[0] * (plane[0] < 0.0F ? maxX : minX)
-						+ plane[1] * (plane[1] < 0.0F ? maxY : minY)
-						+ plane[2] * (plane[2] < 0.0F ? maxZ : minZ) + plane[3] >= 0.0F;
+				inside = nx * (nx < 0.0F ? maxX : minX)
+						+ ny * (ny < 0.0F ? maxY : minY)
+						+ nz * (nz < 0.0F ? maxZ : minZ) + nw >= 0.0F;
 			}
 		}
 

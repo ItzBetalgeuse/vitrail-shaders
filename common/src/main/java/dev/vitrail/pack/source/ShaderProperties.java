@@ -202,6 +202,15 @@ public final class ShaderProperties {
 	private final int continuationCount;
 	private final boolean present;
 
+	/**
+	 * Last preprocessed live line list cached by the define table that produced it, avoiding
+	 * re-evaluating {@code shaders.properties} 25+ times per pack load with identical defines.
+	 */
+	private volatile LiveLines cachedLive;
+
+	private record LiveLines(Map<String, String> defines, List<String> lines) {
+	}
+
 	private ShaderProperties(Builder builder) {
 		this.lines = List.copyOf(builder.lines);
 		// Ordered, like the layout below: a profile selector walks these in the order the pack
@@ -1034,15 +1043,27 @@ public final class ShaderProperties {
 	 */
 	private List<Matcher> live(Pattern pattern, Map<String, String> defines) {
 		List<Matcher> matched = new ArrayList<>();
-
-		PropertiesFile.walk(this.lines, defines, line -> {
+		for (String line : liveLines(defines)) {
 			Matcher match = pattern.matcher(line);
 			if (match.matches()) {
 				matched.add(match);
 			}
-		});
+		}
 
 		return matched;
+	}
+
+	private List<String> liveLines(Map<String, String> defines) {
+		LiveLines cached = this.cachedLive;
+		if (cached != null && cached.defines().equals(defines)) {
+			return cached.lines();
+		}
+
+		List<String> evaluated = new ArrayList<>();
+		PropertiesFile.walk(this.lines, defines, evaluated::add);
+		List<String> frozen = List.copyOf(evaluated);
+		this.cachedLive = new LiveLines(Map.copyOf(defines), frozen);
+		return frozen;
 	}
 
 	/** Whether any word of a multi word directive is one {@link #truth} answers. */

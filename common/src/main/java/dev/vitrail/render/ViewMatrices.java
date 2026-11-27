@@ -137,6 +137,7 @@ public final class ViewMatrices implements ViewSource {
 	private final Matrix4f passModelView = new Matrix4f();
 	private final Matrix4f passModelViewInverse = new Matrix4f();
 	private boolean passSet;
+	private boolean passModelViewInverseDirty;
 
 	/**
 	 * The pass's own projection and its inverse, kept and dropped exactly as the pair above is. The
@@ -146,6 +147,7 @@ public final class ViewMatrices implements ViewSource {
 	private final Matrix4f passProjection = new Matrix4f();
 	private final Matrix4f passProjectionInverse = new Matrix4f();
 	private boolean passProjectionSet;
+	private boolean passProjectionInverseDirty;
 
 	/**
 	 * What was pre-multiplied into {@link #modelView} this frame, kept so that a pass handing in a
@@ -418,10 +420,12 @@ public final class ViewMatrices implements ViewSource {
 			// does not leave half of DH's row standing beside half of the game's.
 			this.distantProjection.m02(0.0F);
 			this.distantProjection.m12(0.0F);
+			ClipSpace.toLegacyDepth(this.distantProjection, this.publishedDistant);
+			this.publishedDistant.invert(this.publishedDistantInverse);
+		} else {
+			this.publishedDistant.set(this.projection);
+			this.publishedDistantInverse.set(this.projectionInverse);
 		}
-
-		ClipSpace.toLegacyDepth(this.distantProjection, this.publishedDistant);
-		this.publishedDistant.invert(this.publishedDistantInverse);
 
 		if (!this.distantSeeded) {
 			this.previousPublishedDistant.set(this.publishedDistant);
@@ -465,7 +469,7 @@ public final class ViewMatrices implements ViewSource {
 					.translate((float) (camera.x() - this.anchorShadowCamera.x),
 							(float) (camera.y() - this.anchorShadowCamera.y),
 							(float) (camera.z() - this.anchorShadowCamera.z));
-			this.mapShadowModelView.invert(this.mapShadowModelViewInverse);
+			this.mapShadowModelView.invertAffine(this.mapShadowModelViewInverse);
 			this.mapShadowProjection.set(this.anchorShadowProjection);
 			this.mapShadowProjectionInverse.set(this.anchorShadowProjectionInverse);
 		}
@@ -484,7 +488,7 @@ public final class ViewMatrices implements ViewSource {
 		}
 
 		snapToGrid(this.shadowModelView, intervalSize, camera);
-		this.shadowModelView.invert(this.shadowModelViewInverse);
+		this.shadowModelView.invertAffine(this.shadowModelViewInverse);
 
 		// Both planes off the same reach, and the reach is the one Iris resolves a -1 with:
 		// ShadowMatrices.createOrthoMatrix is handed -DHCompat.getRenderDistance() * 16 and
@@ -509,7 +513,7 @@ public final class ViewMatrices implements ViewSource {
 		// right for the matrix it draws the shadow map with and wrong for the one it publishes.
 		// We only publish, so this one is always the legacy volume.
 		this.shadowProjection.setOrthoSymmetric(distance * 2.0F, distance * 2.0F, near, far, false);
-		this.shadowProjection.invert(this.shadowProjectionInverse);
+		this.shadowProjection.invertOrtho(this.shadowProjectionInverse);
 
 		if (!this.shadowSeeded) {
 			// The first frame has no map and no history, so the published pair is the fresh one:
@@ -575,7 +579,7 @@ public final class ViewMatrices implements ViewSource {
 
 		if (this.passSet) {
 			this.passModelView.set(cameraBob()).mul(matrix);
-			this.passModelView.invert(this.passModelViewInverse);
+			this.passModelViewInverseDirty = true;
 		}
 	}
 
@@ -596,7 +600,7 @@ public final class ViewMatrices implements ViewSource {
 		this.passProjectionSet = matrix != null;
 		if (this.passProjectionSet) {
 			ClipSpace.toLegacyDepth(matrix, this.passProjection);
-			this.passProjection.invert(this.passProjectionInverse);
+			this.passProjectionInverseDirty = true;
 		}
 	}
 
@@ -674,7 +678,16 @@ public final class ViewMatrices implements ViewSource {
 
 	@Override
 	public Matrix4fc passModelViewInverse() {
-		return this.passSet ? this.passModelViewInverse : this.modelViewInverse;
+		if (!this.passSet) {
+			return this.modelViewInverse;
+		}
+
+		if (this.passModelViewInverseDirty) {
+			this.passModelView.invert(this.passModelViewInverse);
+			this.passModelViewInverseDirty = false;
+		}
+
+		return this.passModelViewInverse;
 	}
 
 	@Override
@@ -684,7 +697,16 @@ public final class ViewMatrices implements ViewSource {
 
 	@Override
 	public Matrix4fc passProjectionInverse() {
-		return this.passProjectionSet ? this.passProjectionInverse : this.projectionInverse;
+		if (!this.passProjectionSet) {
+			return this.projectionInverse;
+		}
+
+		if (this.passProjectionInverseDirty) {
+			this.passProjection.invert(this.passProjectionInverse);
+			this.passProjectionInverseDirty = false;
+		}
+
+		return this.passProjectionInverse;
 	}
 
 	@Override

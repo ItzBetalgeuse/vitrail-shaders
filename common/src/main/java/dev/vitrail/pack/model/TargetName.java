@@ -71,12 +71,26 @@ public final class TargetName {
 			return OptionalInt.empty();
 		}
 
-		String digits = name.substring(IMAGE_PREFIX.length());
-		if (digits.isEmpty() || digits.length() > 2 || !digits.chars().allMatch(Character::isDigit)) {
+		int start = IMAGE_PREFIX.length();
+		int len = name.length() - start;
+		if (len < 1 || len > 2) {
 			return OptionalInt.empty();
 		}
 
-		int index = Integer.parseInt(digits);
+		char first = name.charAt(start);
+		if (first < '0' || first > '9') {
+			return OptionalInt.empty();
+		}
+
+		int index = first - '0';
+		if (len == 2) {
+			char second = name.charAt(start + 1);
+			if (second < '0' || second > '9') {
+				return OptionalInt.empty();
+			}
+
+			index = index * 10 + (second - '0');
+		}
 
 		return index < MAX_TARGETS ? OptionalInt.of(index) : OptionalInt.empty();
 	}

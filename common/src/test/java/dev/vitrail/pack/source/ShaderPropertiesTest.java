@@ -48,6 +48,24 @@ class ShaderPropertiesTest {
 		assertEquals(ShaderProperties.CloudSetting.DEFAULT, dhClouds("clouds = off"));
 	}
 
+	@Test
+	void cachedLiveLinesTrackDefineChanges() throws IOException {
+		Path shaders = Files.createDirectories(this.pack.resolve("shaders"));
+		Files.write(shaders.resolve("shaders.properties"), List.of(
+				"#ifdef FANCY_CLOUDS",
+				"dhClouds = fancy",
+				"#else",
+				"dhClouds = off",
+				"#endif"));
+		try (ShaderPackSource source = ShaderPackSource.open(this.pack)) {
+			ShaderProperties properties = ShaderProperties.parse(source);
+			assertEquals(ShaderProperties.CloudSetting.OFF, properties.dhClouds(Map.of()));
+			assertEquals(ShaderProperties.CloudSetting.FANCY,
+					properties.dhClouds(Map.of("FANCY_CLOUDS", "1")));
+			assertEquals(ShaderProperties.CloudSetting.OFF, properties.dhClouds(Map.of()));
+		}
+	}
+
 	private ShaderProperties.CloudSetting dhClouds(String... lines) throws IOException {
 		Path shaders = Files.createDirectories(this.pack.resolve("shaders"));
 		Files.write(shaders.resolve("shaders.properties"), List.of(lines));

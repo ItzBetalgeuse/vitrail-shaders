@@ -141,37 +141,37 @@ public final class PackValues {
 		// keeps the level of detail the pack wrote or is pinned to the base with the rest.
 		GlslTranslator.askShadowChains(values.state.directives().shadowDepthMipmap(0),
 				values.state.directives().shadowDepthMipmap(1));
-		values.state.endFlashShadows(properties.endFlashShadows(settings.globalDefines(options)));
-		values.state.oldHandLight(properties.oldHandLight(settings.globalDefines(options)));
-		values.skyElements = properties.skyElements(settings.globalDefines(options));
-		values.weather = properties.weather(settings.globalDefines(options));
-		values.rainDepth = properties.rainDepth(settings.globalDefines(options));
-		values.shadowCasters = properties.shadowCasters(settings.globalDefines(options));
-		values.dhShadow = properties.dhShadow(settings.globalDefines(options));
-		ShaderProperties.CloudSetting dhClouds = properties.dhClouds(settings.globalDefines(options));
+		Map<String, String> defines = settings.globalDefines(options);
+		values.state.endFlashShadows(properties.endFlashShadows(defines));
+		values.state.oldHandLight(properties.oldHandLight(defines));
+		values.skyElements = properties.skyElements(defines);
+		values.weather = properties.weather(defines);
+		values.rainDepth = properties.rainDepth(defines);
+		values.shadowCasters = properties.shadowCasters(defines);
+		values.dhShadow = properties.dhShadow(defines);
+		ShaderProperties.CloudSetting dhClouds = properties.dhClouds(defines);
 		values.avoidsDhClouds = dhClouds == ShaderProperties.CloudSetting.OFF
 				|| (dhClouds == ShaderProperties.CloudSetting.DEFAULT
 						&& values.skyElements.clouds() == ShaderProperties.CloudSetting.OFF);
-		values.shadowCull = properties.shadowCull(settings.globalDefines(options));
-		values.separateAo = properties.separateAo(settings.globalDefines(options));
-		values.breaksAnisotropy = properties.breaksAnisotropy(settings.globalDefines(options));
-		values.particleOrdering = properties.particleOrdering(settings.globalDefines(options));
-		values.declare(properties, settings.globalDefines(options));
-		values.readNoise(properties, source, settings.globalDefines(options));
-		values.packImages =
-				PackImages.read(properties, settings.globalDefines(options), source);
-		values.storageImages = properties.imageDirectives(settings.globalDefines(options));
-		values.bufferObjects = properties.bufferObjects(settings.globalDefines(options));
+		values.shadowCull = properties.shadowCull(defines);
+		values.separateAo = properties.separateAo(defines);
+		values.breaksAnisotropy = properties.breaksAnisotropy(defines);
+		values.particleOrdering = properties.particleOrdering(defines);
+		values.declare(properties, defines);
+		values.readNoise(properties, source, defines);
+		values.packImages = PackImages.read(properties, defines, source);
+		values.storageImages = properties.imageDirectives(defines);
+		values.bufferObjects = properties.bufferObjects(defines);
 		CustomStorage.install(values.bufferObjects);
 
 		// Read against the same settings as everything above, which is not a formality: BSL wraps
 		// all its declarations in one conditional and keeps a fifth of them under the #else, so a
 		// reading with an empty table measures a different pack.
-		FaceShading.install(properties.oldLighting(settings.globalDefines(options)));
-		BlockStateIds.install(BlockIds.read(source, settings.globalDefines(options)));
+		FaceShading.install(properties.oldLighting(defines));
+		BlockStateIds.install(BlockIds.read(source, defines));
 		PackNameIds.install(
-				NameIds.read(source, settings.globalDefines(options), NameIds.Kind.ENTITY),
-				NameIds.read(source, settings.globalDefines(options), NameIds.Kind.ITEM));
+				NameIds.read(source, defines, NameIds.Kind.ENTITY),
+				NameIds.read(source, defines, NameIds.Kind.ITEM));
 
 		return values;
 	}

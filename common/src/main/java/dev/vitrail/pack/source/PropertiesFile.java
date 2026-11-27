@@ -26,6 +26,8 @@ public final class PropertiesFile {
 	private static final Pattern DIRECTIVE = Pattern.compile("^\\s*#\\s*(if|ifdef|ifndef|else|elif|endif)\\b.*$");
 	private static final Pattern DEFINE = Pattern.compile("^\\s*#define\\s+([A-Za-z_]\\w*)(.*)$");
 	private static final Pattern UNDEF = Pattern.compile("^\\s*#undef\\s+([A-Za-z_]\\w*).*$");
+	private static final Pattern DIRECTIVE_PREFIX = Pattern.compile("^\\s*#\\s*\\w+");
+	private static final Pattern AFTER_DIRECTIVE = Pattern.compile("^\\s*#\\s*\\w+\\s*");
 
 	private final String name;
 	private final List<String> lines;
@@ -102,25 +104,29 @@ public final class PropertiesFile {
 		StringBuilder joined = null;
 
 		for (String text : lines) {
-			Matcher directive = DIRECTIVE.matcher(text);
-			if (directive.matches()) {
-				apply(directive.group(1), text, conditions, live);
-				continue;
-			}
+			if (startsWithHash(text)) {
+				Matcher directive = DIRECTIVE.matcher(text);
+				if (directive.matches()) {
+					apply(directive.group(1), text, conditions, live);
+					continue;
+				}
 
-			if (!conditions.active()) {
-				continue;
-			}
+				if (!conditions.active()) {
+					continue;
+				}
 
-			Matcher defined = DEFINE.matcher(text);
-			if (defined.matches()) {
-				live.put(defined.group(1), defined.group(2).replaceFirst("//.*$", "").trim());
-				continue;
-			}
+				Matcher defined = DEFINE.matcher(text);
+				if (defined.matches()) {
+					live.put(defined.group(1), stripLineComment(defined.group(2)).trim());
+					continue;
+				}
 
-			Matcher undefined = UNDEF.matcher(text);
-			if (undefined.matches()) {
-				live.remove(undefined.group(1));
+				Matcher undefined = UNDEF.matcher(text);
+				if (undefined.matches()) {
+					live.remove(undefined.group(1));
+					continue;
+				}
+			} else if (!conditions.active()) {
 				continue;
 			}
 
@@ -151,7 +157,7 @@ public final class PropertiesFile {
 		switch (keyword) {
 			case "ifdef", "ifndef" -> {
 				Matcher name = IncludeExpander.DEFINED_NAME
-						.matcher(line.replaceFirst("^\\s*#\\s*\\w+", ""));
+						.matcher(DIRECTIVE_PREFIX.matcher(line).replaceFirst(""));
 				// Nothing that can name a setting after the keyword leaves the group taken, and
 				// anything written after the name is dropped. These files carry the conditionals
 				// a pack's shaders carry, so they get the same reading: one stack, one decision.
@@ -176,6 +182,26 @@ public final class PropertiesFile {
 	}
 
 	private static String after(String line) {
-		return line.replaceAll("^\\s*#\\s*\\w+\\s*", "");
+		return AFTER_DIRECTIVE.matcher(line).replaceFirst("");
+	}
+
+	private static boolean startsWithHash(String line) {
+		int length = line.length();
+		for (int i = 0; i < length; i++) {
+			char c = line.charAt(i);
+			if (c == '#') {
+				return true;
+			}
+			if (!Character.isWhitespace(c)) {
+				return false;
+			}
+		}
+
+		return false;
+	}
+
+	private static String stripLineComment(String value) {
+		int comment = value.indexOf("//");
+		return comment < 0 ? value : value.substring(0, comment);
 	}
 }

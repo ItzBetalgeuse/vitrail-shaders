@@ -8,6 +8,7 @@ import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
 import dev.vitrail.pack.model.TargetName;
 import dev.vitrail.pack.texture.CustomImages;
+import dev.vitrail.render.VulkanPipelineCache;
 import dev.vitrail.render.WideSamplerSets;
 import dev.vitrail.render.storage.StorageBuffers;
 import dev.vitrail.render.storage.StorageImages;
@@ -16,6 +17,7 @@ import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -93,6 +95,28 @@ public abstract class VulkanRenderPipelineMixin {
 		int result = original.call(device, info, allocator, handle);
 		if (result == VK12.VK_SUCCESS) {
 			WideSamplerSets.created(handle.get(0), allocated);
+		}
+
+		return result;
+	}
+
+	/**
+	 * Supplies the shared disk-backed {@code VkPipelineCache} to every graphics pipeline creation
+	 * so the driver reuses compiled GPU ISA across launches and state variants.
+	 */
+	@WrapOperation(method = "compile", require = 2,
+			at = @At(value = "INVOKE",
+					target = "Lorg/lwjgl/vulkan/VK12;vkCreateGraphicsPipelines("
+							+ "Lorg/lwjgl/vulkan/VkDevice;J"
+							+ "Lorg/lwjgl/vulkan/VkGraphicsPipelineCreateInfo$Buffer;"
+							+ "Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
+	private static int vitrail$pipelineCache(VkDevice device, long pipelineCache,
+			VkGraphicsPipelineCreateInfo.Buffer createInfos, VkAllocationCallbacks allocator,
+			LongBuffer pipelines, Operation<Integer> original) {
+		long cache = pipelineCache != 0L ? pipelineCache : VulkanPipelineCache.handle(device);
+		int result = original.call(device, cache, createInfos, allocator, pipelines);
+		if (result == VK12.VK_SUCCESS && cache != 0L) {
+			VulkanPipelineCache.markDirty();
 		}
 
 		return result;

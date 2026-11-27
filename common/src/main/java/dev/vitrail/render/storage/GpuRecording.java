@@ -67,9 +67,9 @@ public final class GpuRecording {
 		barrier.srcStageMask(VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
 				| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 				| VK13.VK_PIPELINE_STAGE_2_TRANSFER_BIT);
-		barrier.srcAccessMask(VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-				| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-				| VK13.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+		// Write-after-read hazards only need the execution dependency in srcStageMask;
+		// including READ bits in srcAccessMask triggers unnecessary cache flushes.
+		barrier.srcAccessMask(VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
 				| VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT);
 		barrier.dstStageMask(VK13.VK_PIPELINE_STAGE_2_TRANSFER_BIT);
 		barrier.dstAccessMask(VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT

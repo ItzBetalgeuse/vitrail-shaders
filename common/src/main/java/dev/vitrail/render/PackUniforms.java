@@ -27,6 +27,7 @@ import java.util.List;
 final class PackUniforms {
 
 	private final UniformBlock block;
+	private final Std140Sink sink = new Std140Sink();
 
 	PackUniforms(List<TranslatedUnit.Uniform> members) {
 		this(members, UniformCatalog.engine());
@@ -50,7 +51,7 @@ final class PackUniforms {
 	}
 
 	void write(Std140Builder into, WorldState world) {
-		this.block.write(new Std140Sink(into), world);
+		this.block.write(this.sink.reset(into), world);
 	}
 
 	/**

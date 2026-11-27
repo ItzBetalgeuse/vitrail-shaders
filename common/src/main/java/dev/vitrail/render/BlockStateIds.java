@@ -3,8 +3,8 @@ package dev.vitrail.render;
 import dev.vitrail.pack.id.BlockIds;
 import dev.vitrail.Vitrail;
 
-import it.unimi.dsi.fastutil.objects.Object2IntMap;
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2IntMap;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
@@ -81,7 +81,7 @@ public final class BlockStateIds {
 	 */
 	private static final int FLUID = 1;
 
-	private static volatile Object2IntMap<BlockState> table = empty();
+	private static volatile Reference2IntMap<BlockState> table = empty();
 
 	/**
 	 * How many tables have been built, which is how a reading taken once can be taken once per
@@ -111,7 +111,7 @@ public final class BlockStateIds {
 	// writer: a pack is installed where the pack is read, and two loads never overlap.
 	@SuppressWarnings("NonAtomicVolatileUpdate")
 	static void install(BlockIds ids) {
-		Object2IntMap<BlockState> built = empty();
+		Reference2IntMap<BlockState> built = empty();
 		List<String> unknown = new ArrayList<>();
 		// A set, because a declaration on a tag walks every block of it and would otherwise say the
 		// same thing forty times over.
@@ -132,7 +132,7 @@ public final class BlockStateIds {
 			}
 		}
 
-		Object2IntMap<BlockState> previous = table;
+		Reference2IntMap<BlockState> previous = table;
 		table = built;
 		generation++;
 		if (!ids.isEmpty()) {
@@ -191,8 +191,8 @@ public final class BlockStateIds {
 	 * ordinary case: a settings file saved with no change to {@code block.properties} rebuilds an
 	 * equal table and asks for nothing.
 	 */
-	private static void rebuildIfMoved(Object2IntMap<BlockState> previous,
-			Object2IntMap<BlockState> built) {
+	private static void rebuildIfMoved(Reference2IntMap<BlockState> previous,
+			Reference2IntMap<BlockState> built) {
 		Minecraft minecraft = Minecraft.getInstance();
 		if (minecraft == null || minecraft.level == null || previous.equals(built)) {
 			return;
@@ -253,7 +253,7 @@ public final class BlockStateIds {
 		return (id + 1) << 1;
 	}
 
-	private static void addBlock(BlockIds.Entry entry, Object2IntMap<BlockState> into,
+	private static void addBlock(BlockIds.Entry entry, Reference2IntMap<BlockState> into,
 			List<String> unknown, Set<String> widened) {
 		Identifier identifier;
 		try {
@@ -279,7 +279,7 @@ public final class BlockStateIds {
 	 * an obvious one: the registry holds the tag under its own identifier and a pack that wrote
 	 * {@code %Minecraft:Logs} would otherwise name nothing.
 	 */
-	private static void addTag(BlockIds.Entry entry, Object2IntMap<BlockState> into,
+	private static void addTag(BlockIds.Entry entry, Reference2IntMap<BlockState> into,
 			List<String> unknown, Set<String> widened) {
 		List<HolderSet.Named<Block>> found = BuiltInRegistries.BLOCK.getTags()
 				.filter(tag -> tag.key().location().getNamespace().equalsIgnoreCase(entry.namespace())
@@ -294,7 +294,7 @@ public final class BlockStateIds {
 		found.forEach(tag -> tag.forEach(block -> add(block.value(), entry, into, widened)));
 	}
 
-	private static void add(Block block, BlockIds.Entry entry, Object2IntMap<BlockState> into,
+	private static void add(Block block, BlockIds.Entry entry, Reference2IntMap<BlockState> into,
 			Set<String> widened) {
 		StateDefinition<Block, BlockState> states = block.getStateDefinition();
 		if (entry.predicates().isEmpty()) {
@@ -342,8 +342,8 @@ public final class BlockStateIds {
 		return true;
 	}
 
-	private static Object2IntMap<BlockState> empty() {
-		Object2IntMap<BlockState> map = new Object2IntOpenHashMap<>();
+	private static Reference2IntMap<BlockState> empty() {
+		Reference2IntMap<BlockState> map = new Reference2IntOpenHashMap<>();
 		map.defaultReturnValue(-1);
 
 		return map;

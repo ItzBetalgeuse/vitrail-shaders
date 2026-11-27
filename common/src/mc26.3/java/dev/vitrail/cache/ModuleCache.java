@@ -1,5 +1,6 @@
 package dev.vitrail.cache;
 
+import dev.vitrail.glsl.DiskCacheStore;
 import dev.vitrail.glsl.LocalZeroes;
 import dev.vitrail.render.PackChain;
 import dev.vitrail.render.PackNames;
@@ -12,29 +13,19 @@ import org.jspecify.annotations.Nullable;
 import org.lwjgl.Version;
 import org.lwjgl.system.MemoryUtil;
 
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Stream;
 
 /**
  * Keeps what the game's compiler makes of each shader unit, on disk, so a second load of the same
@@ -99,7 +90,7 @@ import java.util.stream.Stream;
  * opens. Without that an update would fill a fresh set of keys on top of the set it had just made
  * unreachable, and two packs plus one update would go over the ceiling with nothing in the way. A
  * build carrying a commit keeps one neighbour and so holds two of those ceilings rather than one,
- * and {@link #dropOtherEditions} says which neighbour and why. The Sodium slider writes the number,
+ * and {@link DiskCacheStore#dropOtherEditions} says which neighbour and why. The Sodium slider writes the number,
  * and a store already over it is swept at once. Past the ceiling the units nothing has asked for
  * lately go first, down to three quarters of it so that the sweep is not paid again at the very
  * next write.
@@ -129,10 +120,6 @@ public final class ModuleCache {
 
 	/** Five words is the header alone, so nothing shorter can be a module. */
 	private static final int SHORTEST = 20;
-
-	/** SHA-256, sitting behind the module in every file and answering for it. */
-	private static final int DIGEST_BYTES = 32;
-
 
 	/**
 	 * How large a file may be before it is refused unread. The largest module of the corpus is
@@ -325,7 +312,7 @@ public final class ModuleCache {
 			return null;
 		}
 
-		MessageDigest digest = sha256();
+		MessageDigest digest = DiskCacheStore.sha256();
 
 		feed(digest, FORMAT);
 		feed(digest, Vitrail.cacheVersion());
@@ -372,13 +359,16 @@ public final class ModuleCache {
 
 		Path file = root.resolve(key + SUFFIX);
 		byte[] raw;
+		long lastModified;
 		try {
-			if (Files.size(file) > MOST_BYTES) {
+			BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+			if (attributes.size() > MOST_BYTES) {
 				sayAboutReading("a stored module is larger than any module is");
 
 				return null;
 			}
 
+			lastModified = attributes.lastModifiedTime().toMillis();
 			raw = Files.readAllBytes(file);
 		} catch (IOException e) {
 			// Absent is the ordinary case and unreadable the rare one, and neither is worth a word:
@@ -392,8 +382,8 @@ public final class ModuleCache {
 			return null;
 		}
 
-		int length = raw.length - DIGEST_BYTES;
-		if (length <= 0 || !answersForItself(raw, length)) {
+		int length = raw.length - DiskCacheStore.DIGEST_BYTES;
+		if (length <= 0 || !DiskCacheStore.answersForItself(raw, length)) {
 			sayAboutReading("a stored module did not answer for its own bytes");
 
 			return null;
@@ -404,26 +394,12 @@ public final class ModuleCache {
 			return null;
 		}
 
-		touch(file);
+		DiskCacheStore.touchIfStale(file, lastModified);
 		SERVED.incrementAndGet();
 		SERVED_SINCE_LAUNCH.incrementAndGet();
 		lastUnitNanos = System.nanoTime();
 
 		return spirv;
-	}
-
-	/**
-	 * Whether the digest a file carries answers for the module in front of it.
-	 * <p>
-	 * The magic word and the length are cheap and they are not enough: a file cut on a four byte
-	 * boundary keeps both, and what a cut module reaches next is a native parser with nothing
-	 * between it and the process. This is the check that makes the class's promise true.
-	 */
-	private static boolean answersForItself(byte[] raw, int length) {
-		MessageDigest digest = sha256();
-		digest.update(raw, 0, length);
-
-		return Arrays.equals(digest.digest(), 0, DIGEST_BYTES, raw, length, raw.length);
 	}
 
 	/**
@@ -435,20 +411,25 @@ public final class ModuleCache {
 	 */
 	private static @Nullable ByteBuffer rebuild(byte[] raw, int length) {
 		ByteBuffer spirv = null;
-		try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw, 0, length))) {
-			int size = in.readInt();
-			if (size < SHORTEST || size % 4 != 0 || size > length) {
+		try {
+			if (length < Integer.BYTES + SHORTEST) {
+				throw new IOException("a stored module is truncated (" + length + " bytes)");
+			}
+
+			int size = ((raw[0] & 0xFF) << 24) | ((raw[1] & 0xFF) << 16)
+					| ((raw[2] & 0xFF) << 8) | (raw[3] & 0xFF);
+			if (size < SHORTEST || size % 4 != 0 || Integer.BYTES + size > length) {
 				throw new IOException("a stored module claims " + size + " bytes of SPIR-V");
 			}
 
-			byte[] words = new byte[size];
-			in.readFully(words);
-			if (ByteBuffer.wrap(words).order(ByteOrder.nativeOrder()).getInt(0) != MAGIC) {
+			int magic = ByteBuffer.wrap(raw, Integer.BYTES, Integer.BYTES)
+					.order(ByteOrder.nativeOrder()).getInt();
+			if (magic != MAGIC) {
 				throw new IOException("a stored module does not open on the SPIR-V magic word");
 			}
 
 			spirv = MemoryUtil.memAlloc(size);
-			spirv.put(words);
+			spirv.put(raw, Integer.BYTES, size);
 			spirv.flip();
 
 			return spirv;
@@ -500,10 +481,10 @@ public final class ModuleCache {
 			return;
 		}
 
-		byte[] raw;
+		byte[] combined;
 		try {
-			raw = describe(spirv);
-		} catch (IOException | RuntimeException e) {
+			combined = describeWithDigest(spirv);
+		} catch (RuntimeException e) {
 			sayAboutStoring("a module could not be written down (" + e + ")");
 
 			return;
@@ -514,12 +495,10 @@ public final class ModuleCache {
 				+ Long.toHexString(Thread.currentThread().threadId()) + PART_SUFFIX);
 
 		try {
-			// The module, then the digest that answers for it. Behind rather than in front, so
-			// nothing inside has to move to make room for it.
-			Files.write(part, raw);
-			Files.write(part, sha256(raw), StandardOpenOption.APPEND);
-			move(part, file);
-			BYTES.addAndGet(raw.length + (long) DIGEST_BYTES);
+			// Single write of length + SPIR-V + trailing digest, then atomic move.
+			Files.write(part, combined);
+			DiskCacheStore.move(part, file);
+			BYTES.addAndGet(combined.length);
 		} catch (IOException e) {
 			sayAboutWriting("a module could not be stored", e);
 
@@ -537,16 +516,23 @@ public final class ModuleCache {
 		}
 	}
 
-	/** The words, behind their length, in the order {@link #rebuild} reads them back. */
-	private static byte[] describe(ByteBuffer spirv) throws IOException {
+	/** Length prefix, SPIR-V bytes, and trailing SHA-256 packed into one array for a single write. */
+	private static byte[] describeWithDigest(ByteBuffer spirv) {
 		// A view of its own, so the caller's position and limit are left where they were.
 		ByteBuffer view = spirv.duplicate();
-		byte[] words = new byte[view.remaining()];
-		view.get(words);
-		ByteBuffer raw = ByteBuffer.allocate(Integer.BYTES + words.length);
-		raw.putInt(words.length).put(words);
+		int size = view.remaining();
+		int payloadLength = Integer.BYTES + size;
+		byte[] combined = new byte[payloadLength + DiskCacheStore.DIGEST_BYTES];
+		combined[0] = (byte) (size >>> 24);
+		combined[1] = (byte) (size >>> 16);
+		combined[2] = (byte) (size >>> 8);
+		combined[3] = (byte) size;
+		view.get(combined, Integer.BYTES, size);
+		MessageDigest digest = DiskCacheStore.sha256();
+		digest.update(combined, 0, payloadLength);
+		System.arraycopy(digest.digest(), 0, combined, payloadLength, DiskCacheStore.DIGEST_BYTES);
 
-		return raw.array();
+		return combined;
 	}
 
 	/**
@@ -631,7 +617,7 @@ public final class ModuleCache {
 
 	/**
 	 * Makes the edition's directory, clears out what other editions left but for the one neighbour
-	 * {@link #dropOtherEditions} spares, and measures what is left.
+	 * {@link DiskCacheStore#dropOtherEditions} spares, and measures what is left.
 	 * <p>
 	 * The only moment at which a leftover neighbour can be swept up: nothing else has been handed
 	 * the directory yet, because {@link #directory} is set on the last line, so a {@code .part} seen
@@ -642,105 +628,15 @@ public final class ModuleCache {
 			Path root = Vitrail.platform().gameDirectory().resolve(Vitrail.MOD_ID).resolve(FOLDER);
 			Path mine = root.resolve(Vitrail.cacheEdition());
 			Files.createDirectories(mine);
-			touch(mine);
-			dropOtherEditions(root, mine, Vitrail.cacheEditionFamily());
-			BYTES.set(total(scan(mine, true)));
+			DiskCacheStore.touch(mine);
+			DiskCacheStore.dropOtherEditions(root, mine, Vitrail.cacheEditionFamily(),
+					EDITION_SEPARATOR);
+			BYTES.set(DiskCacheStore.total(DiskCacheStore.scan(mine, PART_SUFFIX, true)));
 			directory = mine;
 		} catch (IOException | RuntimeException e) {
 			unavailable = true;
 			Vitrail.logger().warn("No module cache this run, so every shader is compiled: {}",
 					e.toString());
-		}
-	}
-
-	/**
-	 * Deletes what another edition left, because not one of its keys can be asked for by this build
-	 * and the ceiling has to be about the blobs that are still reachable.
-	 * <p>
-	 * <strong>A build carrying a commit spares one of them</strong>, the edition of its own family
-	 * used most recently. Two builds of one version are two editions, and a developer moving between
-	 * them would otherwise have each of them empty the other's folder on the way in, which is every
-	 * pack compiled from cold at every swap and exactly what an edition exists to prevent. One is
-	 * what a swap needs, and it is also what bounds the disk: two editions under one ceiling each,
-	 * rather than a folder for every build ever made. A third build's folder goes at the launch
-	 * after it.
-	 * <p>
-	 * A build whose edition IS the family spares none, so a player's store holds the one edition it
-	 * always held. That is every RELEASE, and also a development build git could answer no question
-	 * for, which carries no commit to name a folder of its own with.
-	 */
-	private static void dropOtherEditions(Path root, Path mine, String family) throws IOException {
-		List<Path> entries;
-		try (Stream<Path> found = Files.list(root)) {
-			entries = found.toList();
-		}
-
-		String kept = mine.getFileName().toString().equals(family)
-				? "" : newestSibling(entries, mine, family);
-
-		for (Path entry : entries) {
-			if (!entry.equals(mine) && !entry.getFileName().toString().equals(kept)) {
-				dropTree(entry);
-			}
-		}
-	}
-
-	/**
-	 * The name of the edition of this family used most recently, or empty when this build is the
-	 * only one of its family to have run here. A directory has a name, so an empty answer matches
-	 * nothing.
-	 */
-	private static String newestSibling(List<Path> entries, Path mine, String family)
-			throws IOException {
-		String newest = "";
-		long stamp = Long.MIN_VALUE;
-
-		for (Path entry : entries) {
-			String name = entry.getFileName().toString();
-			if (entry.equals(mine) || !ofFamily(name, family)) {
-				continue;
-			}
-
-			long when = Files.getLastModifiedTime(entry).toMillis();
-			if (when > stamp) {
-				stamp = when;
-				newest = name;
-			}
-		}
-
-		return newest;
-	}
-
-	/**
-	 * Whether a directory name is an edition of this family: the family entire, or the family and
-	 * then a commit behind the separator {@link Vitrail#cacheEdition()} puts between them.
-	 * <p>
-	 * The separator is what makes this an answer and not a guess. A name beginning with the family
-	 * is not an edition of it: {@code ...+mc26.20} begins with {@code ...+mc26.2} and is another
-	 * game version altogether, whose blobs are exactly the ones nothing can ever ask for again, so a
-	 * prefix on its own would spare the folder that most needs sweeping.
-	 */
-	private static boolean ofFamily(String name, String family) {
-		return name.equals(family) || name.startsWith(family + EDITION_SEPARATOR);
-	}
-
-	private static void dropTree(Path entry) throws IOException {
-		try (Stream<Path> tree = Files.walk(entry)) {
-			for (Path found : tree.sorted(Comparator.reverseOrder()).toList()) {
-				Files.deleteIfExists(found);
-			}
-		}
-	}
-
-	private static byte[] sha256(byte[] raw) {
-		return sha256().digest(raw);
-	}
-
-	private static MessageDigest sha256() {
-		try {
-			return MessageDigest.getInstance("SHA-256");
-		} catch (NoSuchAlgorithmException e) {
-			throw new IllegalStateException("SHA-256 is required of every Java runtime", e);
 		}
 	}
 
@@ -764,80 +660,6 @@ public final class ModuleCache {
 		digest.update(raw);
 	}
 
-	/** The neighbour and then the move, which is what makes a half written file impossible. */
-	private static void move(Path part, Path file) throws IOException {
-		try {
-			Files.move(part, file, StandardCopyOption.ATOMIC_MOVE);
-		} catch (AtomicMoveNotSupportedException e) {
-			Files.move(part, file, StandardCopyOption.REPLACE_EXISTING);
-		}
-	}
-
-	/**
-	 * Marks a unit as asked for, so that the sweep drops what nothing loads rather than what was
-	 * written longest ago. A stamp that cannot be set costs a worse choice later and nothing now.
-	 * <p>
-	 * The edition's own directory is stamped the same way at {@link #open}, and that is the half
-	 * that has to be written down: a file system already moves a directory's stamp when a unit is
-	 * created inside it, so a run that WROTE is stamped whether this line exists or not, while a run
-	 * that hit on everything wrote nothing and would read as abandoned by the very next build.
-	 * Between the two, the stamp is the last time the edition was used at all.
-	 */
-	private static void touch(Path file) {
-		try {
-			Files.setLastModifiedTime(file, FileTime.from(Instant.now()));
-		} catch (IOException ignored) {
-			// Deliberately silent, and deliberately not a miss: the blob itself is fine either way.
-		}
-	}
-
-	/**
-	 * Every unit on disk, oldest stamp first.
-	 * <p>
-	 * <strong>A neighbour is only ever deleted when {@code prunePartials} says so, which is at
-	 * {@link #open} and nowhere else.</strong> A sweep runs while other workers are in the middle of
-	 * their own writes, and deleting what they are holding open takes their unit down on one system
-	 * and aborts the whole sweep with a refusal on the other. What a sweep does with a neighbour is
-	 * ignore it: it is not reachable, it is about to become a unit, and it is nobody's to count.
-	 * <p>
-	 * A file that goes missing between the listing and the question is skipped rather than fatal,
-	 * for the same reason: the listing is a snapshot and the directory is not frozen behind it.
-	 */
-	private static List<Unit> scan(Path root, boolean prunePartials) throws IOException {
-		List<Unit> units = new ArrayList<>();
-
-		try (Stream<Path> entries = Files.list(root)) {
-			for (Path entry : entries.toList()) {
-				if (entry.getFileName().toString().endsWith(PART_SUFFIX)) {
-					if (prunePartials) {
-						Files.deleteIfExists(entry);
-					}
-				} else {
-					try {
-						units.add(new Unit(entry, Files.getLastModifiedTime(entry).toMillis(),
-								Files.size(entry)));
-					} catch (IOException ignored) {
-						// Gone, or momentarily unreadable. One unit uncounted, and the next sweep
-						// counts it.
-					}
-				}
-			}
-		}
-
-		units.sort(Comparator.comparingLong(Unit::stamp));
-
-		return units;
-	}
-
-	private static long total(List<Unit> units) {
-		long sum = 0L;
-		for (Unit unit : units) {
-			sum += unit.size();
-		}
-
-		return sum;
-	}
-
 	/**
 	 * Brings the directory back under the ceiling, oldest stamp first.
 	 * <p>
@@ -859,11 +681,11 @@ public final class ModuleCache {
 
 			long total = BYTES.get();
 			try {
-				List<Unit> units = scan(root, false);
-				total = total(units);
+				List<DiskCacheStore.Entry> units = DiskCacheStore.scan(root, PART_SUFFIX, false);
+				total = DiskCacheStore.total(units);
 				long before = total;
 
-				for (Unit unit : units) {
+				for (DiskCacheStore.Entry unit : units) {
 					if (total <= sweepTarget()) {
 						break;
 					}
@@ -920,9 +742,5 @@ public final class ModuleCache {
 
 	private static String megabytes(long amount) {
 		return String.format(Locale.ROOT, "%.1f", amount / 1048576.0D);
-	}
-
-	/** One file of the cache, with what the sweep needs to order it and to subtract it. */
-	private record Unit(Path path, long stamp, long size) {
 	}
 }

@@ -88,8 +88,7 @@ public abstract class LevelRendererFeaturesMixin {
 				null, OptionalDouble.empty());
 
 		EntityDraw.translucentFeatures(true);
-		try (RenderPass pass = LevelPass.open(opener.get(), colour, null, opener)) {
-			RenderSystem.bindDefaultUniforms(pass);
+		try (RenderPass pass = LevelPass.openLazy(colour, null, opener)) {
 			frame.executeSeeThrough(pass);
 		} finally {
 			EntityDraw.translucentFeatures(false);

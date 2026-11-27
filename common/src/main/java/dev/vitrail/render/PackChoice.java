@@ -72,6 +72,7 @@ public final class PackChoice {
 	private static volatile List<String> removed = List.of();
 	private static volatile boolean packsFirst = true;
 	private static volatile boolean packOff;
+	private static volatile boolean loweredImprovedTransparency;
 
 	/**
 	 * Whether {@code pack.txt} named a pack this folder does not hold, which is the one way of
@@ -213,6 +214,7 @@ public final class PackChoice {
 				TerrainDraw.wanted(false);
 				EntityDraw.wanted(false);
 				HandDraw.wanted(false);
+				restoreImprovedTransparency();
 				// The empty folder is the smaller half of the truth whenever a pack was named: what a
 				// player who has just deleted or renamed their only one needs told is which name went
 				// unanswered, and the folder being empty is why.
@@ -244,6 +246,7 @@ public final class PackChoice {
 				TerrainDraw.wanted(false);
 				EntityDraw.wanted(false);
 				HandDraw.wanted(false);
+				restoreImprovedTransparency();
 				if (namedAPack()) {
 					packIsMissing(gameDirectory);
 					OpenedPack.forgetKept();
@@ -327,7 +330,7 @@ public final class PackChoice {
 			//
 			// Read from the one file rather than from the report above, because a refusal has to
 			// hold at every load and the report is taken once.
-			List<String> required = new ArrayList<>(PackLoader.properties(pack).requiredFeatures());
+			List<String> required = new ArrayList<>(session.requiredFeatures());
 			// Only the names this engine has not built refuse the pack: the block emission
 			// attribute rides in the chunk element, a pack declaring HIGHER_SHADOWCOLOR draws the
 			// light into the eight it asked for, a storage block is bound off the pack's own
@@ -637,6 +640,27 @@ public final class PackChoice {
 		if (options.improvedTransparency().get()) {
 			options.improvedTransparency().set(false);
 			options.graphicsPreset().set(GraphicsPreset.CUSTOM);
+			loweredImprovedTransparency = true;
+		}
+	}
+
+	/**
+	 * Restores improved transparency when shaders are switched off or no pack is selected, if
+	 * Vitrail was the one that lowered it earlier in this session.
+	 */
+	private static void restoreImprovedTransparency() {
+		if (!loweredImprovedTransparency || PackChain.drawingPack()) {
+			return;
+		}
+
+		Minecraft minecraft = Minecraft.getInstance();
+		if (minecraft == null || minecraft.options == null) {
+			return;
+		}
+
+		loweredImprovedTransparency = false;
+		if (!minecraft.options.improvedTransparency().get()) {
+			minecraft.options.improvedTransparency().set(true);
 		}
 	}
 

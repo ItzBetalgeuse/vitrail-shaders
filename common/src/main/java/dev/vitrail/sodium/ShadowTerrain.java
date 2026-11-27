@@ -347,6 +347,7 @@ public final class ShadowTerrain {
 		// where the clear would have been: the pack's own refusal still comes first, since a pack
 		// that keeps the opaque world out of its map has nothing to keep.
 		boolean drawTerrain = ShadowAmortisation.drawTerrainThisFrame() || !TerrainDraw.shadowMapKept();
+		SodiumApi.beginShadowStage();
 
 		// Refused by the pack rather than skipped for cheapness.
 		if (casters.terrain() && drawTerrain) {

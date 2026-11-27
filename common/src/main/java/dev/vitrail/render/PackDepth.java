@@ -22,6 +22,7 @@ import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.resources.Identifier;
 import org.joml.Vector4f;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -502,8 +503,9 @@ final class PackDepth {
 		}
 
 		if (!this.distantHoldsFar) {
-			encoder.clearColorTexture(this.distantOpaque.texture(), FAR_PLANE);
-			encoder.clearColorTexture(this.distantScene.texture(), FAR_PLANE);
+			BatchTransfers.clearAll(encoder,
+					List.of(this.distantOpaque.texture(), this.distantScene.texture()),
+					List.of(FAR_PLANE, FAR_PLANE));
 			this.distantHoldsFar = true;
 		}
 

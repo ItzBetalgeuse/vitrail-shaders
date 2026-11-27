@@ -4,9 +4,11 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import dev.vitrail.render.GeometryHold;
+import dev.vitrail.render.VulkanPipelineCache;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -33,5 +35,11 @@ public abstract class VulkanDeviceMixin {
 			+ "Lcom/mojang/renderpearl/api/buffers/GpuBuffer;", at = @At("HEAD"), require = 1)
 	private void vitrail$flushBeforeBufferUpload(CallbackInfoReturnable<GpuBuffer> callback) {
 		GeometryHold.flushIdle(() -> "initial buffer upload");
+	}
+
+	/** Persists and destroys the shared Vulkan pipeline cache before the logical device closes. */
+	@Inject(method = "close", at = @At("HEAD"), require = 1)
+	private void vitrail$closePipelineCache(CallbackInfo callback) {
+		VulkanPipelineCache.close(((VulkanDevice) (Object) this).vkDevice());
 	}
 }

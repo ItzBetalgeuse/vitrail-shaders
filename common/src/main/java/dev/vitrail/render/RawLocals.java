@@ -114,15 +114,62 @@ public final class RawLocals {
 			return spirv;
 		}
 
-		// The same allocator and the same zeroing as the game's own copy, since the module closes
-		// this buffer exactly as it would have closed that one.
-		ByteBuffer zeroed = MemoryUtil.memCalloc(result.words().length * 4);
+		// Every byte is overwritten by the patched words, so memAlloc avoids zero-filling twice.
+		ByteBuffer zeroed = MemoryUtil.memAlloc(result.words().length * 4);
 		zeroed.order(ByteOrder.nativeOrder()).asIntBuffer().put(result.words());
 		MemoryUtil.memFree(spirv);
 		ZEROED.incrementAndGet();
 		VALUES.addAndGet(result.variables() + result.undefs());
 
 		return zeroed;
+	}
+
+	/**
+	 * Runs both {@link LocalZeroes} and {@link PackNames} in a single native-to-Java-to-native
+	 * round-trip, freeing {@code spirv} only if at least one pass modified the SPIR-V words.
+	 */
+	public static ByteBuffer patchAll(String filename, ByteBuffer spirv) {
+		if (!ours(filename)) {
+			return spirv;
+		}
+
+		boolean wantZeroes = !raw();
+		boolean wantStrip = !ShaderDebugInfo.asked();
+		if (!wantZeroes && !wantStrip) {
+			return spirv;
+		}
+
+		int[] words = new int[spirv.remaining() / 4];
+		spirv.duplicate().order(ByteOrder.nativeOrder()).asIntBuffer().get(words);
+		boolean changed = false;
+
+		if (wantZeroes) {
+			WALKED.incrementAndGet();
+			LocalZeroes.Result zeroResult = LocalZeroes.apply(words);
+			if (zeroResult.changed()) {
+				words = zeroResult.words();
+				ZEROED.incrementAndGet();
+				VALUES.addAndGet(zeroResult.variables() + zeroResult.undefs());
+				changed = true;
+			}
+		}
+
+		if (wantStrip) {
+			int[] stripped = PackNames.stripWords(filename, words);
+			if (stripped != words) {
+				words = stripped;
+				changed = true;
+			}
+		}
+
+		if (!changed) {
+			return spirv;
+		}
+
+		ByteBuffer out = MemoryUtil.memAlloc(words.length * 4);
+		out.order(ByteOrder.nativeOrder()).asIntBuffer().put(words);
+		MemoryUtil.memFree(spirv);
+		return out;
 	}
 
 	/**

@@ -9,24 +9,17 @@ import dev.vitrail.pack.texture.VolumeAtlas;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
@@ -80,7 +73,7 @@ import java.util.zip.InflaterOutputStream;
  * where the two halves are put together, for this cache and for the module cache at once.
  * <p>
  * A build that carries a commit keeps one neighbour rather than emptying the whole folder, and
- * {@link #dropOtherEditions} says which and why.
+ * {@link DiskCacheStore#dropOtherEditions} says which and why.
  */
 public final class TranslationCache {
 
@@ -89,6 +82,7 @@ public final class TranslationCache {
 
 	private static final String FOLDER = "translations";
 	private static final String SUFFIX = ".tr";
+	private static final String READS_SUFFIX = ".reads";
 	private static final String PART_SUFFIX = ".part";
 
 	/**
@@ -98,11 +92,7 @@ public final class TranslationCache {
 	 */
 	private static final String EDITION_SEPARATOR = "_";
 
-	/** SHA-256, sitting behind the blob in every file and answering for it. */
-	private static final int DIGEST_BYTES = 32;
-
-	/**
-	 * How large one file may be before it is refused unread. A translated program comes to a
+	/** How large one file may be before it is refused unread. A translated program comes to a
 	 * quarter of a megabyte before it is squeezed, so this is two orders of magnitude of room; what
 	 * it is really for is a file that grew for a reason nothing here can name, which would
 	 * otherwise be read whole into the heap before anything got the chance to refuse it.
@@ -157,7 +147,7 @@ public final class TranslationCache {
 	 * <p>
 	 * The edition names a whole set of keys at once: nothing under another one can be asked for by
 	 * this build, and the ceiling has to be about what is still reachable. One neighbour is spared
-	 * for the build that owns it, and {@link #dropOtherEditions} says which and why. Called once,
+	 * for the build that owns it, and {@link DiskCacheStore#dropOtherEditions} says which and why. Called once,
 	 * before the first pack is read; a failure here leaves the cache off for the run and the loads
 	 * exactly as long as they were.
 	 *
@@ -184,11 +174,12 @@ public final class TranslationCache {
 			try {
 				Files.createDirectories(mine);
 				if (!family.isEmpty()) {
-					touch(mine);
-					dropOtherEditions(mine.getParent(), mine, family);
+					DiskCacheStore.touch(mine);
+					DiskCacheStore.dropOtherEditions(mine.getParent(), mine, family,
+							EDITION_SEPARATOR);
 				}
 
-				BYTES.set(total(scan(mine, true)));
+				BYTES.set(DiskCacheStore.total(DiskCacheStore.scan(mine, PART_SUFFIX, true)));
 				directory = mine;
 				problem = "";
 			} catch (IOException | RuntimeException e) {
@@ -262,16 +253,19 @@ public final class TranslationCache {
 
 		Path file = root.resolve(key + SUFFIX);
 		byte[] raw;
+		long lastModified;
 		try {
 			// Asked before the read and not after it: the digest sits behind the blob, so nothing
 			// can answer for a file that is not already whole in the heap, and a file that grew
 			// past what a translation is would be read before anything could refuse it.
-			if (Files.size(file) > MOST_BYTES) {
+			BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+			if (attributes.size() > MOST_BYTES) {
 				refuse("a stored translation is larger than any translation is");
 
 				return null;
 			}
 
+			lastModified = attributes.lastModifiedTime().toMillis();
 			raw = Files.readAllBytes(file);
 		} catch (IOException e) {
 			// Absent is the ordinary case and unreadable the rare one. What follows either way is
@@ -285,8 +279,8 @@ public final class TranslationCache {
 			return null;
 		}
 
-		int length = raw.length - DIGEST_BYTES;
-		if (length <= 0 || !answersForItself(raw, length)) {
+		int length = raw.length - DiskCacheStore.DIGEST_BYTES;
+		if (length <= 0 || !DiskCacheStore.answersForItself(raw, length)) {
 			return null;
 		}
 
@@ -306,7 +300,7 @@ public final class TranslationCache {
 			return null;
 		}
 
-		touch(file);
+		DiskCacheStore.touchIfStale(file, lastModified);
 		SERVED.incrementAndGet();
 
 		return program;
@@ -333,16 +327,14 @@ public final class TranslationCache {
 				+ Long.toHexString(Thread.currentThread().threadId()) + PART_SUFFIX);
 
 		try {
-			// The blob, then the digest that answers for it, then the move. A process killed
+			// Single write of blob + trailing digest, then atomic move. A process killed
 			// halfway through leaves a neighbour and never half a translation under a whole name.
-			Files.write(part, raw);
-			Files.write(part, sha256(raw), StandardOpenOption.APPEND);
-			move(part, file);
+			int written = DiskCacheStore.writeWithTrailingDigest(part, file, raw);
 			// Added whether or not this replaced a blob already under the same key, which happens
 			// whenever a lookup refused one and the translation wrote over it. The count then runs
 			// ahead of the directory until a sweep rescans and puts it right, which is what the
 			// sweep does before it deletes anything.
-			BYTES.addAndGet(raw.length + (long) DIGEST_BYTES);
+			BYTES.addAndGet(written);
 		} catch (IOException e) {
 			try {
 				Files.deleteIfExists(part);
@@ -359,6 +351,117 @@ public final class TranslationCache {
 	}
 
 	/**
+	 * Looks up the cached set of vertex input elements read by a terrain vertex shader, or null on
+	 * miss. Avoids running {@code GlslTranslator.prepare()} on every warm pack load.
+	 */
+	static Set<String> lookupReads(String key) {
+		Path root = directory;
+		if (key == null || root == null) {
+			return null;
+		}
+
+		Path file = root.resolve(key + READS_SUFFIX);
+		byte[] raw;
+		long lastModified;
+		try {
+			BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+			if (attributes.size() > 64 * 1024L) {
+				return null;
+			}
+
+			lastModified = attributes.lastModifiedTime().toMillis();
+			raw = Files.readAllBytes(file);
+		} catch (IOException e) {
+			return null;
+		}
+
+		int length = raw.length - DiskCacheStore.DIGEST_BYTES;
+		if (length < 0 || !DiskCacheStore.answersForItself(raw, length)) {
+			return null;
+		}
+
+		DiskCacheStore.touchIfStale(file, lastModified);
+		if (length == 0) {
+			return Set.of();
+		}
+
+		String text = new String(raw, 0, length, StandardCharsets.UTF_8);
+		Set<String> reads = new LinkedHashSet<>();
+		int start = 0;
+		for (int i = 0; i <= text.length(); i++) {
+			if (i == text.length() || text.charAt(i) == '\n') {
+				if (i > start) {
+					reads.add(text.substring(start, i));
+				}
+				start = i + 1;
+			}
+		}
+
+		return Set.copyOf(reads);
+	}
+
+	/** Persists the vertex element reads discovered for a terrain vertex shader. */
+	static void storeReads(String key, Set<String> reads) {
+		Path root = directory;
+		if (key == null || root == null) {
+			return;
+		}
+
+		byte[] raw = String.join("\n", reads).getBytes(StandardCharsets.UTF_8);
+		Path file = root.resolve(key + READS_SUFFIX);
+		Path part = root.resolve(key + "-"
+				+ Long.toHexString(Thread.currentThread().threadId()) + PART_SUFFIX);
+		try {
+			BYTES.addAndGet(DiskCacheStore.writeWithTrailingDigest(part, file, raw));
+		} catch (IOException e) {
+			try {
+				Files.deleteIfExists(part);
+			} catch (IOException ignored) {
+				// Collected by the next sweep.
+			}
+		}
+	}
+
+	/** Cache key for {@link #lookupReads} and {@link #storeReads}, matching every input to vertex reads. */
+	static String readsKeyOf(ExpandedUnit vertex, VertexInputs inputs, String program,
+			Map<String, VolumeAtlas> volumes) {
+		if (directory == null) {
+			return null;
+		}
+
+		MessageDigest digest = DiskCacheStore.sha256();
+		feed(digest, "reads-v1");
+		feed(digest, GlslTranslator.emissionSwitches());
+		feed(digest, VendorExtensions.key());
+		for (Map.Entry<String, String> define
+				: EngineDefines.table(EngineDefines.machine()).entrySet()) {
+			feed(digest, define.getKey());
+			feed(digest, define.getValue());
+		}
+
+		feed(digest, inputs.name());
+		feed(digest, program);
+		digest.update(intBytes(volumes.size()));
+		for (Map.Entry<String, VolumeAtlas> volume : volumes.entrySet()) {
+			feed(digest, volume.getKey());
+			digest.update(intBytes(volume.getValue().width()));
+			digest.update(intBytes(volume.getValue().height()));
+			digest.update(intBytes(volume.getValue().depth()));
+			digest.update(new byte[] {(byte) (volume.getValue().clamp() ? 1 : 0)});
+		}
+
+		feed(digest, ProgramStage.VERTEX.name());
+		feed(digest, vertex.entry());
+		feed(digest, vertex.version());
+		feedLines(digest, vertex.lines());
+		byte[] live = vertex.live().toByteArray();
+		digest.update(intBytes(live.length));
+		digest.update(live);
+
+		return HexFormat.of().formatHex(digest.digest());
+	}
+
+	/**
 	 * What names this translation on disk, or null when there is nowhere to look.
 	 * <p>
 	 * Each piece goes in behind its own length, so that two different splits of the same characters
@@ -372,7 +475,7 @@ public final class TranslationCache {
 			return null;
 		}
 
-		MessageDigest digest = sha256();
+		MessageDigest digest = DiskCacheStore.sha256();
 		feed(digest, TranslatedProgramCodec.FORMAT);
 		// The switches of the translator itself, which are the one input that is not an argument:
 		// the trig substitution and the shadow comparison both change what it emits and neither
@@ -473,13 +576,6 @@ public final class TranslationCache {
 		return blob.toByteArray();
 	}
 
-	private static boolean answersForItself(byte[] raw, int length) {
-		MessageDigest digest = sha256();
-		digest.update(raw, 0, length);
-
-		return Arrays.equals(digest.digest(), 0, DIGEST_BYTES, raw, length, raw.length);
-	}
-
 	private static void feed(MessageDigest digest, String text) {
 		byte[] raw = text.getBytes(StandardCharsets.UTF_8);
 		digest.update(intBytes(raw.length));
@@ -493,18 +589,58 @@ public final class TranslationCache {
 	 * is counted first, so the key does not move.
 	 */
 	private static void feedLines(MessageDigest digest, List<String> lines) {
-		int length = Math.max(0, lines.size() - 1);
-		for (String line : lines) {
-			length += utf8Length(line);
+		int count = lines.size();
+		int length = Math.max(0, count - 1);
+		for (int at = 0; at < count; at++) {
+			length += utf8Length(lines.get(at));
 		}
 
 		digest.update(intBytes(length));
-		for (int at = 0; at < lines.size(); at++) {
+		byte[] buffer = new byte[4096];
+		int pos = 0;
+		for (int at = 0; at < count; at++) {
 			if (at > 0) {
-				digest.update((byte) '\n');
+				if (pos == buffer.length) {
+					digest.update(buffer, 0, pos);
+					pos = 0;
+				}
+				buffer[pos++] = '\n';
 			}
 
-			digest.update(lines.get(at).getBytes(StandardCharsets.UTF_8));
+			String line = lines.get(at);
+			int lineLen = line.length();
+			boolean ascii = true;
+			for (int i = 0; i < lineLen; i++) {
+				if (line.charAt(i) >= 0x80) {
+					ascii = false;
+					break;
+				}
+			}
+
+			if (ascii) {
+				int i = 0;
+				while (i < lineLen) {
+					int chunk = Math.min(lineLen - i, buffer.length - pos);
+					for (int k = 0; k < chunk; k++) {
+						buffer[pos++] = (byte) line.charAt(i + k);
+					}
+					i += chunk;
+					if (pos == buffer.length) {
+						digest.update(buffer, 0, pos);
+						pos = 0;
+					}
+				}
+			} else {
+				if (pos > 0) {
+					digest.update(buffer, 0, pos);
+					pos = 0;
+				}
+				digest.update(line.getBytes(StandardCharsets.UTF_8));
+			}
+		}
+
+		if (pos > 0) {
+			digest.update(buffer, 0, pos);
 		}
 	}
 
@@ -537,163 +673,9 @@ public final class TranslationCache {
 		};
 	}
 
-	private static byte[] sha256(byte[] raw) {
-		return sha256().digest(raw);
-	}
-
-	private static MessageDigest sha256() {
-		try {
-			return MessageDigest.getInstance("SHA-256");
-		} catch (NoSuchAlgorithmException e) {
-			throw new IllegalStateException("SHA-256 is required of every Java runtime", e);
-		}
-	}
-
-	private static void move(Path part, Path file) throws IOException {
-		try {
-			Files.move(part, file, StandardCopyOption.ATOMIC_MOVE);
-		} catch (AtomicMoveNotSupportedException e) {
-			Files.move(part, file, StandardCopyOption.REPLACE_EXISTING);
-		}
-	}
-
-	/**
-	 * Marks a blob as asked for, so a sweep drops what nothing loads rather than what is oldest,
-	 * and at install the edition's own directory as opened.
-	 * <p>
-	 * The directory is stamped for the choice {@link #dropOtherEditions} makes, and stamped at
-	 * install rather than only by the blobs landing in it: a file system moves a directory's own
-	 * stamp when a blob is created inside it, so without this line a run that hit on everything and
-	 * wrote nothing would leave a folder reading as abandoned. With it, the stamp is the last time
-	 * the edition was used at all, by a launch or by a write.
-	 */
-	private static void touch(Path file) {
-		try {
-			Files.setLastModifiedTime(file, FileTime.from(Instant.now()));
-		} catch (IOException ignored) {
-			// A stamp that cannot be set costs a worse choice at the next sweep and nothing now.
-		}
-	}
-
-	/**
-	 * Deletes what another edition left, sparing one neighbour when this build has a commit in its
-	 * name: the edition of this build's own family used most recently.
-	 * <p>
-	 * Two builds of one version are two editions, and a developer moving between them would
-	 * otherwise have each of them empty the other's folder on the way in, which is every pack
-	 * translated from cold at every swap. One is what a swap needs, and it is what bounds the disk
-	 * at two editions rather than at one per build ever made. A build whose edition IS the family
-	 * spares none, which is every release and also a development build no commit could be read for.
-	 */
-	private static void dropOtherEditions(Path root, Path mine, String family) throws IOException {
-		List<Path> entries;
-		try (Stream<Path> found = Files.list(root)) {
-			entries = found.toList();
-		}
-
-		String kept = mine.getFileName().toString().equals(family)
-				? "" : newestSibling(entries, mine, family);
-
-		for (Path entry : entries) {
-			if (!entry.equals(mine) && !entry.getFileName().toString().equals(kept)) {
-				dropTree(entry);
-			}
-		}
-	}
-
-	/**
-	 * The name of the edition of this family used most recently, or empty when this build is the
-	 * only one of its family to have run here. A directory has a name, so an empty answer matches
-	 * nothing.
-	 */
-	private static String newestSibling(List<Path> entries, Path mine, String family)
-			throws IOException {
-		String newest = "";
-		long stamp = Long.MIN_VALUE;
-
-		for (Path entry : entries) {
-			String name = entry.getFileName().toString();
-			if (entry.equals(mine) || !ofFamily(name, family)) {
-				continue;
-			}
-
-			long when = Files.getLastModifiedTime(entry).toMillis();
-			if (when > stamp) {
-				stamp = when;
-				newest = name;
-			}
-		}
-
-		return newest;
-	}
-
-	/**
-	 * Whether a directory name is an edition of this family: the family entire, or the family and
-	 * then a commit behind the separator.
-	 * <p>
-	 * The separator is what makes this an answer and not a guess. A name beginning with the family
-	 * is not an edition of it: {@code ...mc26.20} begins with {@code ...mc26.2} and is another game
-	 * version altogether, whose blobs are exactly the ones nothing can ever ask for again, so a
-	 * prefix on its own would spare the folder that most needs sweeping.
-	 */
-	private static boolean ofFamily(String name, String family) {
-		return name.equals(family) || name.startsWith(family + EDITION_SEPARATOR);
-	}
-
 	/** Whatever a directory name cannot hold, replaced so that a name is never two names. */
 	private static String plain(String text) {
 		return text.replaceAll("[^A-Za-z0-9._-]", "_");
-	}
-
-	private static void dropTree(Path entry) throws IOException {
-		try (Stream<Path> tree = Files.walk(entry)) {
-			for (Path found : tree.sorted(Comparator.reverseOrder()).toList()) {
-				Files.deleteIfExists(found);
-			}
-		}
-	}
-
-	/**
-	 * Every blob on disk, oldest stamp first.
-	 * <p>
-	 * <strong>A neighbour is only deleted when {@code prunePartials} says so, which is at install
-	 * and nowhere else.</strong> A sweep runs while other workers are in the middle of their own
-	 * writes, and deleting what they hold open takes their blob down on one system and aborts the
-	 * sweep on the other. What a sweep does with a neighbour is ignore it.
-	 */
-	private static List<Blob> scan(Path root, boolean prunePartials) throws IOException {
-		List<Blob> blobs = new ArrayList<>();
-
-		try (Stream<Path> entries = Files.list(root)) {
-			for (Path entry : entries.toList()) {
-				if (entry.getFileName().toString().endsWith(PART_SUFFIX)) {
-					if (prunePartials) {
-						Files.deleteIfExists(entry);
-					}
-				} else {
-					try {
-						blobs.add(new Blob(entry, Files.getLastModifiedTime(entry).toMillis(),
-								Files.size(entry)));
-					} catch (IOException ignored) {
-						// Gone, or momentarily unreadable. One blob uncounted, and the next sweep
-						// counts it.
-					}
-				}
-			}
-		}
-
-		blobs.sort(Comparator.comparingLong(Blob::stamp));
-
-		return blobs;
-	}
-
-	private static long total(List<Blob> blobs) {
-		long sum = 0L;
-		for (Blob blob : blobs) {
-			sum += blob.size();
-		}
-
-		return sum;
 	}
 
 	/**
@@ -711,10 +693,10 @@ public final class TranslationCache {
 
 			long total = BYTES.get();
 			try {
-				List<Blob> blobs = scan(root, false);
-				total = total(blobs);
+				List<DiskCacheStore.Entry> blobs = DiskCacheStore.scan(root, PART_SUFFIX, false);
+				total = DiskCacheStore.total(blobs);
 
-				for (Blob blob : blobs) {
+				for (DiskCacheStore.Entry blob : blobs) {
 					if (total <= SWEEP_TARGET) {
 						break;
 					}
@@ -732,9 +714,5 @@ public final class TranslationCache {
 				BYTES.set(total);
 			}
 		}
-	}
-
-	/** One file of the cache, with what the sweep needs to order it and to subtract it. */
-	private record Blob(Path path, long stamp, long size) {
 	}
 }

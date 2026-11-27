@@ -6,8 +6,10 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.systems.CommandEncoder;
+import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -199,6 +201,8 @@ final class TargetCopies {
 	 * names, with the clears still owed paid ahead of it.
 	 */
 	void take(CommandEncoder encoder) {
+		List<GpuTexture> sources = new ArrayList<>(this.copies.size());
+		List<GpuTexture> destinations = new ArrayList<>(this.copies.size());
 		for (Map.Entry<Key, TargetSurface> entry : this.copies.entrySet()) {
 			TargetSurface source = this.sources.get(entry.getKey());
 			TargetSurface copy = entry.getValue();
@@ -206,10 +210,11 @@ final class TargetCopies {
 				continue;
 			}
 
-			encoder.copyTextureToTexture(source.texture(), copy.texture(), 0, 0, 0, 0, 0,
-					copy.width(), copy.height());
+			sources.add(source.texture());
+			destinations.add(copy.texture());
 		}
 
+		BatchTransfers.copyAll(encoder, sources, destinations);
 		this.written = true;
 	}
 

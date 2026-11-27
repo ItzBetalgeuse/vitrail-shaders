@@ -105,7 +105,6 @@ public final class IncludeExpander {
 	private static final Pattern ERROR = Pattern.compile("^\\s*#\\s*error\\b.*$");
 
 	/** The two comment shapes a directive's tail is stripped of, compiled once for every line. */
-	private static final Pattern LINE_COMMENT = Pattern.compile("//.*");
 	private static final Pattern BLOCK_COMMENT = Pattern.compile("/\\*.*?\\*/");
 
 	private final ShaderPackSource source;
@@ -254,12 +253,14 @@ public final class IncludeExpander {
 			}
 
 			String line = logical.text();
-			if (state.inBlockComment && !INCLUDE.matcher(line).matches()) {
+			char first = logical.first();
+			if (state.inBlockComment && (first != '#' || directiveInitial(line) != 'i'
+					|| !INCLUDE.matcher(line).matches())) {
 				String settled = conditions.active()
 						? OptionRewriter.apply(line, this.settings.chosen(), this.settings.scale())
 						: line;
 				if (settled.equals(line)) {
-					state.emit(logical.physical(), conditions.active());
+					state.emit(logical, conditions.active());
 				} else {
 					state.emit(settled, true);
 				}
@@ -267,18 +268,42 @@ public final class IncludeExpander {
 				continue;
 			}
 
-			String directive = handleCondition(logical, relative, conditions, state);
-			if (directive != null) {
-				if (directive.equals(line)) {
-					state.emit(logical.physical(), true);
+			if (first != '#') {
+				if (!conditions.active()) {
+					// Kept as it was, so that what the compiler discards is what is written here.
+					state.emit(logical, false);
+					continue;
+				}
+
+				if (first == '/' || first == 'c') {
+					String tracked = trackNonDirective(line, first, state);
+					if (tracked.equals(line)) {
+						state.emit(logical, true);
+					} else {
+						state.emit(tracked, true);
+					}
 				} else {
-					state.emit(directive, true);
+					state.emit(logical, true);
 				}
 
 				continue;
 			}
 
-			if (ERROR.matcher(line).matches()) {
+			char kw = directiveInitial(line);
+			if (kw == 'i' || kw == 'e') {
+				String directive = handleCondition(logical, kw, relative, conditions, state);
+				if (directive != null) {
+					if (directive.equals(line)) {
+						state.emit(logical, true);
+					} else {
+						state.emit(directive, true);
+					}
+
+					continue;
+				}
+			}
+
+			if (kw == 'e' && ERROR.matcher(line).matches()) {
 				report(conditions, state, relative, logical,
 						"the reference only logs it, so it is not written out");
 				// A block comment the message opens still has to open, or its body would be code.
@@ -288,42 +313,50 @@ public final class IncludeExpander {
 				continue;
 			}
 
-			Matcher include = INCLUDE.matcher(line);
-			if (include.matches()) {
-				state.seen++;
-				if (conditions.active()) {
-					follow(file, include.group(1), depth, state);
-				} else {
-					state.skipped++;
-					state.emit("// include not taken: " + include.group(1), false);
-				}
+			if (kw == 'i') {
+				Matcher include = INCLUDE.matcher(line);
+				if (include.matches()) {
+					state.seen++;
+					if (conditions.active()) {
+						follow(file, include.group(1), depth, state);
+					} else {
+						state.skipped++;
+						state.emit("// include not taken: " + include.group(1), false);
+					}
 
-				continue;
+					continue;
+				}
 			}
 
 			if (!conditions.active()) {
 				// Kept as it was, so that what the compiler discards is what is written here.
-				state.emit(logical.physical(), false);
+				state.emit(logical, false);
 				continue;
 			}
 
-			Matcher version = VERSION.matcher(line);
-			if (version.matches()) {
-				// A unit has exactly one version directive and it is the entry file's. Later
-				// ones come from includes and would be an error where they land.
-				if (state.version == null) {
-					state.version = LINE_COMMENT.matcher(version.group(1)).replaceAll("").trim();
-					state.emit(logical.physical(), true);
+			if (kw == 'v') {
+				Matcher version = VERSION.matcher(line);
+				if (version.matches()) {
+					// A unit has exactly one version directive and it is the entry file's. Later
+					// ones come from includes and would be an error where they land.
+					if (state.version == null) {
+						state.version = stripLineComment(version.group(1));
+						state.emit(logical, true);
+					}
+
+					continue;
 				}
-
-				continue;
 			}
 
-			String tracked = track(line, state);
-			if (tracked.equals(line)) {
-				state.emit(logical.physical(), true);
+			if (kw == 'd' || kw == 'u') {
+				String tracked = track(line, kw, state);
+				if (tracked.equals(line)) {
+					state.emit(logical, true);
+				} else {
+					state.emit(tracked, true);
+				}
 			} else {
-				state.emit(tracked, true);
+				state.emit(logical, true);
 			}
 		}
 
@@ -361,7 +394,13 @@ public final class IncludeExpander {
 	 * conditional the pack wrote loosely and an {@code #error} turned into a comment, and no pack
 	 * of the corpus continues any of those.
 	 */
-	private record Logical(String text, int number, List<String> physical) {
+	private record Logical(String text, int number, List<String> physical, char first,
+			boolean hasCommentChars) {
+
+		private static Logical of(String text, int number, List<String> physical) {
+			return new Logical(text, number, physical, firstNonWhitespace(text),
+					text.indexOf('/') >= 0 || text.indexOf('*') >= 0);
+		}
 	}
 
 	/** The file's lines as the compiler joins them, kept on the opening with the raw lines. */
@@ -395,14 +434,14 @@ public final class IncludeExpander {
 			}
 
 			joined.append(line);
-			logical.add(new Logical(joined.toString(), number, List.copyOf(physical)));
+			logical.add(Logical.of(joined.toString(), number, List.copyOf(physical)));
 			number += physical.size();
 			joined.setLength(0);
 			physical.clear();
 		}
 
 		if (!physical.isEmpty()) {
-			logical.add(new Logical(joined.toString(), number, List.copyOf(physical)));
+			logical.add(Logical.of(joined.toString(), number, List.copyOf(physical)));
 		}
 
 		return logical;
@@ -414,39 +453,43 @@ public final class IncludeExpander {
 	 * @return null when the line is not a conditional directive, and otherwise the text to write,
 	 *         which is the line itself unless the pack wrote the directive loosely
 	 */
-	private String handleCondition(Logical logical, String relative, ConditionStack conditions,
-			State state) {
+	private String handleCondition(Logical logical, char kw, String relative,
+			ConditionStack conditions, State state) {
 		String line = logical.text();
 
-		Matcher ifDefined = IF_DEFINED.matcher(line);
-		if (ifDefined.matches()) {
-			state.conditionals++;
-			state.openInOutput++;
+		if (kw == 'i') {
+			Matcher ifDefined = IF_DEFINED.matcher(line);
+			if (ifDefined.matches()) {
+				state.conditionals++;
+				state.openInOutput++;
 
-			return defined(logical, relative, ifDefined, conditions, state);
-		}
-
-		Matcher iff = IF.matcher(line);
-		if (iff.matches()) {
-			state.conditionals++;
-			state.openInOutput++;
-			if (!beyondComments(iff.group(2)).isEmpty()) {
-				String written = rewritten(iff.group(2), state);
-				if (written != null) {
-					conditions.rewrittenIfDirective(written.equals("1"));
-
-					return iff.group(1) + "#if " + written;
-				}
-
-				conditions.ifDirective(() -> decide(iff.group(2), state));
-				return line;
+				return defined(logical, relative, ifDefined, conditions, state);
 			}
 
-			report(conditions, state, relative, logical,
-					"no expression follows it, so the group it opens is not taken");
-			conditions.rewrittenIfDirective(false);
+			Matcher iff = IF.matcher(line);
+			if (iff.matches()) {
+				state.conditionals++;
+				state.openInOutput++;
+				if (!beyondComments(iff.group(2)).isEmpty()) {
+					String written = rewritten(iff.group(2), state);
+					if (written != null) {
+						conditions.rewrittenIfDirective(written.equals("1"));
 
-			return iff.group(1) + "#if 0";
+						return iff.group(1) + "#if " + written;
+					}
+
+					conditions.ifDirective(() -> decide(iff.group(2), state));
+					return line;
+				}
+
+				report(conditions, state, relative, logical,
+						"no expression follows it, so the group it opens is not taken");
+				conditions.rewrittenIfDirective(false);
+
+				return iff.group(1) + "#if 0";
+			}
+
+			return null;
 		}
 
 		Matcher elif = ELIF.matcher(line);
@@ -584,7 +627,7 @@ public final class IncludeExpander {
 
 	/** What the compiler still has to read once the comments are taken out of a directive's tail. */
 	private static String beyondComments(String tail) {
-		String code = BLOCK_COMMENT.matcher(tail).replaceAll(" ");
+		String code = tail.indexOf("/*") >= 0 ? BLOCK_COMMENT.matcher(tail).replaceAll(" ") : tail;
 		int line = code.indexOf("//");
 		int unterminated = code.indexOf("/*");
 		if (line >= 0) {
@@ -669,26 +712,89 @@ public final class IncludeExpander {
 	 * Applies the chosen settings to a declaration and keeps the define table in step with the
 	 * text actually written, so that a later conditional sees what the compiler will see.
 	 */
-	private String track(String line, State state) {
-		Matcher undef = UNDEF.matcher(line);
-		if (undef.matches()) {
-			state.defines.remove(undef.group(1));
+	private String track(String line, char kw, State state) {
+		if (kw == 'u') {
+			Matcher undef = UNDEF.matcher(line);
+			if (undef.matches()) {
+				state.defines.remove(undef.group(1));
+			}
 			return line;
 		}
 
-		Matcher original = DEFINE.matcher(line);
 		String rewritten = OptionRewriter.apply(line, this.settings.chosen(), this.settings.scale());
-		Matcher applied = DEFINE.matcher(rewritten);
+		if (rewritten.equals(line)) {
+			Matcher applied = DEFINE.matcher(line);
+			if (applied.matches()) {
+				state.defines.put(applied.group(1), stripLineComment(applied.group(2)));
+			}
+			return line;
+		}
 
+		Matcher applied = DEFINE.matcher(rewritten);
 		if (applied.matches()) {
-			state.defines.put(applied.group(1),
-					LINE_COMMENT.matcher(applied.group(2)).replaceAll("").trim());
-		} else if (original.matches()) {
-			// The line declared something and no longer does: a switch that was turned off.
-			state.defines.remove(original.group(1));
+			state.defines.put(applied.group(1), stripLineComment(applied.group(2)));
+		} else {
+			Matcher original = DEFINE.matcher(line);
+			if (original.matches()) {
+				// The line declared something and no longer does: a switch that was turned off.
+				state.defines.remove(original.group(1));
+			}
 		}
 
 		return rewritten;
+	}
+
+	/**
+	 * Fast-path of {@link #track} for lines whose first non-whitespace character is not {@code '#'}:
+	 * only {@code //#define} (starting with {@code '/'}) can become a macro definition after option
+	 * rewriting, and only {@code const ...} (starting with {@code 'c'}) can be rewritten as a
+	 * constant option.
+	 */
+	private String trackNonDirective(String line, char first, State state) {
+		String rewritten = OptionRewriter.apply(line, this.settings.chosen(), this.settings.scale());
+		if (first == '/' && !rewritten.equals(line)) {
+			Matcher applied = DEFINE.matcher(rewritten);
+			if (applied.matches()) {
+				state.defines.put(applied.group(1), stripLineComment(applied.group(2)));
+			}
+		}
+
+		return rewritten;
+	}
+
+	private static String stripLineComment(String text) {
+		int slash = text.indexOf("//");
+		return (slash >= 0 ? text.substring(0, slash) : text).trim();
+	}
+
+	/** First non-whitespace character after the leading {@code '#'}, or 0 if none. */
+	private static char directiveInitial(String line) {
+		int hash = line.indexOf('#');
+		if (hash < 0) {
+			return 0;
+		}
+
+		int length = line.length();
+		for (int i = hash + 1; i < length; i++) {
+			char c = line.charAt(i);
+			if (!Character.isWhitespace(c)) {
+				return c;
+			}
+		}
+
+		return 0;
+	}
+
+	private static char firstNonWhitespace(String line) {
+		int length = line.length();
+		for (int i = 0; i < length; i++) {
+			char c = line.charAt(i);
+			if (!Character.isWhitespace(c)) {
+				return c;
+			}
+		}
+
+		return 0;
 	}
 
 	/**
@@ -792,21 +898,28 @@ public final class IncludeExpander {
 
 		private void emit(String line, boolean taken) {
 			add(line, taken);
-			this.inBlockComment = BlockComments.openAfter(line, this.inBlockComment);
+			if (line.indexOf('/') >= 0 || line.indexOf('*') >= 0) {
+				this.inBlockComment = BlockComments.openAfter(line, this.inBlockComment);
+			}
 		}
 
 		/**
-		 * Lines a backslash joins, whose comments are read over the joined text: a line comment
-		 * continued that way hides the line under it too.
+		 * Emits an unmodified logical line using its precomputed joined text and comment-char flag,
+		 * avoiding per-line StringBuilder allocations and comment scans on plain code lines.
 		 */
-		private void emit(List<String> lines, boolean taken) {
-			StringBuilder joined = new StringBuilder();
-			for (String line : lines) {
-				add(line, taken);
-				joined.append(line.endsWith("\\") ? line.substring(0, line.length() - 1) : line);
+		private void emit(Logical logical, boolean taken) {
+			List<String> physical = logical.physical();
+			if (physical.size() == 1) {
+				add(logical.text(), taken);
+			} else {
+				for (int i = 0; i < physical.size(); i++) {
+					add(physical.get(i), taken);
+				}
 			}
 
-			this.inBlockComment = BlockComments.openAfter(joined.toString(), this.inBlockComment);
+			if (logical.hasCommentChars()) {
+				this.inBlockComment = BlockComments.openAfter(logical.text(), this.inBlockComment);
+			}
 		}
 
 		private void add(String line, boolean taken) {

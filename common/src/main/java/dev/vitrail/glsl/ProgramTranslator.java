@@ -159,8 +159,16 @@ public final class ProgramTranslator {
 		// The caller keeps the answer per opening, so the passes a file serves clock it once.
 		long began = System.nanoTime();
 		try {
-			return GlslTranslator.prepare(vertex, ProgramStage.VERTEX, inputs, inputs.elements(),
-					alphaTest, coverage, program, volumes).reads();
+			String key = TranslationCache.readsKeyOf(vertex, inputs, program, volumes);
+			Set<String> served = TranslationCache.lookupReads(key);
+			if (served != null) {
+				return served;
+			}
+
+			Set<String> computed = GlslTranslator.prepare(vertex, ProgramStage.VERTEX, inputs,
+					inputs.elements(), alphaTest, coverage, program, volumes).reads();
+			TranslationCache.storeReads(key, computed);
+			return computed;
 		} finally {
 			LoadClock.translation(System.nanoTime() - began);
 		}

@@ -27,9 +27,7 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.nio.LongBuffer;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * The shader storage buffers a pack declared with {@code bufferObject.N}, allocated on the Vulkan
@@ -45,12 +43,15 @@ public final class StorageBuffers implements AutoCloseable {
 
 	private static volatile StorageBuffers current = none();
 
+	private static final Bound[] NO_BINDINGS = new Bound[0];
+
 	private final BufferObject.Reading declared;
 	private final List<Allocated> allocated = new ArrayList<>();
 
-	/** Each allocation under the index the pack declared it at, rebuilt with {@link #allocated}. */
-	private Map<Integer, Bound> bindings = Map.of();
+	/** Each allocation indexed by its declared {@code bufferObject.N} index, rebuilt with {@link #allocated}. */
+	private Bound[] bindings = NO_BINDINGS;
 	private GpuBuffer dummy;
+	private GpuBufferSlice dummySlice;
 	private int lastWidth;
 	private int lastHeight;
 
@@ -76,21 +77,37 @@ public final class StorageBuffers implements AutoCloseable {
 	}
 
 	private Bound lookup(String name) {
-		if (this.bindings.isEmpty()) {
+		Bound[] table = this.bindings;
+		if (table.length == 0) {
 			return null;
 		}
 
 		int index = CustomStorage.indexOf(name);
-		return index < 0 ? null : this.bindings.get(index);
+		return index >= 0 && index < table.length ? table[index] : null;
 	}
 
 	private void rebind() {
-		Map<Integer, Bound> bound = new HashMap<>();
+		int maxIndex = -1;
 		for (Allocated buffer : this.allocated) {
-			bound.putIfAbsent(buffer.declared.index(), new Bound(buffer.buffer, buffer.bytes));
+			if (buffer.declared.index() > maxIndex) {
+				maxIndex = buffer.declared.index();
+			}
 		}
 
-		this.bindings = Map.copyOf(bound);
+		if (maxIndex < 0) {
+			this.bindings = NO_BINDINGS;
+			return;
+		}
+
+		Bound[] table = new Bound[maxIndex + 1];
+		for (Allocated buffer : this.allocated) {
+			int idx = buffer.declared.index();
+			if (idx >= 0 && table[idx] == null) {
+				table[idx] = new Bound(buffer.buffer, buffer.bytes);
+			}
+		}
+
+		this.bindings = table;
 	}
 
 	/**
@@ -185,6 +202,7 @@ public final class StorageBuffers implements AutoCloseable {
 		if (this.dummy == null) {
 			this.dummy = device.createBuffer(() -> "vitrail ssbo placeholder",
 					GpuBuffer.USAGE_UNIFORM, 16);
+			this.dummySlice = this.dummy.slice(0, 16);
 		}
 	}
 
@@ -208,7 +226,7 @@ public final class StorageBuffers implements AutoCloseable {
 	}
 
 	private GpuBufferSlice placeholder() {
-		return this.dummy == null ? null : this.dummy.slice(0, 16);
+		return this.dummySlice;
 	}
 
 	/**
@@ -290,7 +308,8 @@ public final class StorageBuffers implements AutoCloseable {
 		}
 
 		this.allocated.clear();
-		this.bindings = Map.of();
+		this.bindings = NO_BINDINGS;
+		this.dummySlice = null;
 		if (this.dummy != null) {
 			this.dummy.close();
 			this.dummy = null;

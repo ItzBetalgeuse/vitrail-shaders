@@ -19,6 +19,7 @@ import dev.vitrail.pack.texture.CustomImages;
 import dev.vitrail.render.storage.GpuRecording;
 import dev.vitrail.render.storage.StorageBuffers;
 import dev.vitrail.render.storage.StorageImages;
+import dev.vitrail.render.timing.PassBarrier;
 import dev.vitrail.uniform.ClipSpace;
 import dev.vitrail.uniform.UniformCatalog;
 import dev.vitrail.Vitrail;
@@ -373,11 +374,11 @@ final class PackCompute implements AutoCloseable {
 	 * @param distant what that pass reads as {@code dhDepthTex0}, on the same split, or null for
 	 *                the far plane on the frames the pack drew no far terrain
 	 */
-	void dispatchBefore(String program, CommandEncoder encoder, GpuDevice device, PackValues values,
+	int dispatchBefore(String program, CommandEncoder encoder, GpuDevice device, PackValues values,
 			ColorTargets targets, TargetSchedule.Bound step, GpuTextureView depth,
 			GpuTextureView distant, int width, int height) {
-		dispatchChain(this.chained.get(program), program, encoder, device, values, targets, step,
-				depth, distant, width, height);
+		return dispatchChain(this.chained.get(program), program, encoder, device, values, targets,
+				step, depth, distant, width, height);
 	}
 
 	/**
@@ -392,11 +393,11 @@ final class PackCompute implements AutoCloseable {
 	 * and the caller answers that: {@link TargetSchedule#passing} rather than the step of a pass,
 	 * since there is no pass.
 	 */
-	void dispatchAlone(String program, CommandEncoder encoder, GpuDevice device, PackValues values,
+	int dispatchAlone(String program, CommandEncoder encoder, GpuDevice device, PackValues values,
 			ColorTargets targets, TargetSchedule.Bound step, GpuTextureView depth,
 			GpuTextureView distant, int width, int height) {
-		dispatchChain(this.alone.get(program), program, encoder, device, values, targets, step,
-				depth, distant, width, height);
+		return dispatchChain(this.alone.get(program), program, encoder, device, values, targets,
+				step, depth, distant, width, height);
 	}
 
 	/** The programs {@link #dispatchAlone} answers for, which the chain has to find a moment for. */
@@ -404,11 +405,11 @@ final class PackCompute implements AutoCloseable {
 		return this.alone.keySet();
 	}
 
-	private void dispatchChain(List<Pass> attached, String program, CommandEncoder encoder,
+	private int dispatchChain(List<Pass> attached, String program, CommandEncoder encoder,
 			GpuDevice device, PackValues values, ColorTargets targets, TargetSchedule.Bound step,
 			GpuTextureView depth, GpuTextureView distant, int width, int height) {
 		if (attached == null || attached.isEmpty()) {
-			return;
+			return 0;
 		}
 
 		// The hold first, as the head-of-frame dispatch does: the first pass of a chain half can
@@ -419,7 +420,7 @@ final class PackCompute implements AutoCloseable {
 		VulkanCommandEncoder recorder = recorder(encoder);
 		VulkanDevice vulkan = vulkan(device);
 		if (recorder == null || vulkan == null) {
-			return;
+			return 0;
 		}
 
 		VkCommandBuffer commands = ((VulkanCommandEncoderAccessor) recorder).vitrail$commandBuffer();
@@ -427,10 +428,15 @@ final class PackCompute implements AutoCloseable {
 			beforeChainCompute(commands, stack);
 		}
 
+		boolean previousDispatched = false;
+		int writtenColours = 0;
 		for (Pass pass : attached) {
 			try {
-				pass.dispatch(vulkan, recorder, commands, values, targets, width, height, step, depth,
-						distant);
+				if (pass.dispatch(vulkan, recorder, commands, values, targets, width, height, step,
+						depth, distant, previousDispatched)) {
+					previousDispatched = true;
+					writtenColours |= pass.writtenColourMask;
+				}
 			} catch (GpuDeviceLossException e) {
 				throw e;
 			} catch (RuntimeException e) {
@@ -447,6 +453,8 @@ final class PackCompute implements AutoCloseable {
 		if (this.announcedChains.add(program)) {
 			Vitrail.logger().info("Dispatched {} compute pass(es) at {}", attached.size(), program);
 		}
+
+		return writtenColours;
 	}
 
 	void dispatch(PackValues values, ColorTargets targets) {
@@ -496,9 +504,13 @@ final class PackCompute implements AutoCloseable {
 		RenderTarget main = minecraft == null ? null : minecraft.gameRenderer.mainRenderTarget();
 		int width = main == null ? 0 : main.width;
 		int height = main == null ? 0 : main.height;
+		boolean previousDispatched = false;
 		for (Pass pass : this.passes) {
 			try {
-				pass.dispatch(vulkan, recorder, commands, values, targets, width, height, null, null, null);
+				if (pass.dispatch(vulkan, recorder, commands, values, targets, width, height, null,
+						null, null, previousDispatched)) {
+					previousDispatched = true;
+				}
 			} catch (GpuDeviceLossException e) {
 				throw e;
 			} catch (RuntimeException e) {
@@ -628,22 +640,24 @@ final class PackCompute implements AutoCloseable {
 	 */
 	private static long samplerFor(ColorTargets targets, SamplerPlan samplers, String name) {
 		boolean noise = "noisetex".equals(name);
-		// Every other name keeps the answer this line gave before there was one place to ask:
-		// customImageFilter is NEAREST for a name no image directive declared.
-		FilterMode filter = noise ? FilterMode.LINEAR : switch (samplers.binding(name).kind()) {
-			case SHADOW_COLOUR -> FilterMode.LINEAR;
-			case SHADOW_DEPTH -> targets.shadow().depthFilter(samplers.withoutTranslucents(name));
-			default -> PackPass.customImageFilter(name);
-		};
+		if (noise) {
+			return ((VulkanGpuSampler) PackPass.sampler(true, FilterMode.LINEAR, false)).vkSampler();
+		}
 
-		// The map's chain is the third road's half of one answer, asked of the map like the filter:
-		// it is filled at the tail of the stage that drew it and stands for the whole frame, so a
-		// compute reads it exactly as the pass it hangs off does. Nothing else a compute binds
-		// carries a chain a dispatch could safely climb.
-		boolean mipmaps = !noise && samplers.binding(name).kind() == SamplerPlan.Kind.SHADOW_DEPTH
-				&& targets.shadow().depthMipmapped(samplers.withoutTranslucents(name));
+		SamplerPlan.Kind kind = samplers.binding(name).kind();
+		FilterMode filter;
+		boolean mipmaps = false;
+		if (kind == SamplerPlan.Kind.SHADOW_COLOUR) {
+			filter = FilterMode.LINEAR;
+		} else if (kind == SamplerPlan.Kind.SHADOW_DEPTH) {
+			boolean withoutTranslucents = samplers.withoutTranslucents(name);
+			filter = targets.shadow().depthFilter(withoutTranslucents);
+			mipmaps = targets.shadow().depthMipmapped(withoutTranslucents);
+		} else {
+			filter = PackPass.customImageFilter(name);
+		}
 
-		return ((VulkanGpuSampler) PackPass.sampler(noise, filter, mipmaps)).vkSampler();
+		return ((VulkanGpuSampler) PackPass.sampler(false, filter, mipmaps)).vkSampler();
 	}
 
 	/**
@@ -653,11 +667,19 @@ final class PackCompute implements AutoCloseable {
 	 * geometry just wrote.
 	 */
 	private static void afterShadowGeometry(VkCommandBuffer commands, MemoryStack stack) {
+		if (PassBarrier.full()) {
+			VulkanCommandEncoder.memoryBarrier(commands, stack);
+			return;
+		}
+
 		shaderBarrier(commands, stack,
 				VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
-						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-				VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+						| VK13.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+				VK13.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+						| VK13.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT,
 				VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 				VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
 						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
@@ -672,10 +694,13 @@ final class PackCompute implements AutoCloseable {
 		shaderBarrier(commands, stack, VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 				VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 				VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
-						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+						| VK13.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 				VK13.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
 						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_READ_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT);
 	}
 
 	/**
@@ -684,9 +709,18 @@ final class PackCompute implements AutoCloseable {
 	 * barrier, which orders graphics against graphics; this names the compute stage as the reader.
 	 */
 	private static void beforeChainCompute(VkCommandBuffer commands, MemoryStack stack) {
-		shaderBarrier(commands, stack, VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+		if (PassBarrier.full()) {
+			VulkanCommandEncoder.memoryBarrier(commands, stack);
+			return;
+		}
+
+		shaderBarrier(commands, stack,
+				VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+						| VK13.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 				VK13.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+						| VK13.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT,
 				VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 				VK13.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
 						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
@@ -702,11 +736,33 @@ final class PackCompute implements AutoCloseable {
 		shaderBarrier(commands, stack, VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 				VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 				VK13.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
-						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+						| VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+						| VK13.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 				VK13.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
 						| VK13.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
 						| VK13.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_READ_BIT
+						| VK13.VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	}
+
+	/**
+	 * Orders storage writes of one compute pass before the reads or writes of the next compute
+	 * pass in the same dispatch list, without stalling the rest of the pipeline.
+	 */
+	private static void betweenComputes(VkCommandBuffer commands, MemoryStack stack) {
+		if (PassBarrier.full()) {
+			VulkanCommandEncoder.memoryBarrier(commands, stack);
+			return;
+		}
+
+		shaderBarrier(commands, stack,
+				VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+				VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+				VK13.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+				VK13.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+						| VK13.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
 	private static void shaderBarrier(VkCommandBuffer commands, MemoryStack stack, long srcStage,
@@ -748,7 +804,26 @@ final class PackCompute implements AutoCloseable {
 		private long pipelineLayout;
 		private long pipeline;
 		private List<ComputeShader.Binding> entries = List.of();
+		private PreparedEntry[] prepared = new PreparedEntry[0];
+		private boolean usesUniformBuffer;
+		private int writtenColourMask;
 		private boolean compiled;
+
+		private enum EntryKind {
+			SHARED_BUFFER,
+			STORAGE_BUFFER,
+			UNIFORM_BUFFER,
+			COLOUR_IMAGE,
+			COLORTEX,
+			DEPTH,
+			DISTANT_DEPTH,
+			CENTER_DEPTH,
+			OTHER_IMAGE
+		}
+
+		private record PreparedEntry(String name, EntryKind kind, int targetIndex,
+				SamplerPlan.Binding binding) {
+		}
 
 		/**
 		 * The std430 size of the block {@link SharedMemory} moved this compute's shared variables
@@ -781,20 +856,24 @@ final class PackCompute implements AutoCloseable {
 		 * @param distant the far terrain's depth on the same terms
 		 * @param recorder the encoder {@code commands} belongs to, whose slot an allocated set lives in
 		 */
-		private void dispatch(VulkanDevice vulkan, VulkanCommandEncoder recorder,
+		private boolean dispatch(VulkanDevice vulkan, VulkanCommandEncoder recorder,
 				VkCommandBuffer commands, PackValues values, ColorTargets targets, int width,
-				int height, TargetSchedule.Bound step, GpuTextureView depth, GpuTextureView distant) {
+				int height, TargetSchedule.Bound step, GpuTextureView depth, GpuTextureView distant,
+				boolean barrierBefore) {
 			if (!this.compiled) {
 				compile(vulkan);
 			}
 
 			if (this.pipeline == 0L) {
-				return;
+				return false;
 			}
 
 			writeBlock(values);
 			try (MemoryStack stack = MemoryStack.stackPush()) {
-				VulkanCommandEncoder.memoryBarrier(commands, stack);
+				if (barrierBefore) {
+					betweenComputes(commands, stack);
+				}
+
 				VK12.vkCmdBindPipeline(commands, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, this.pipeline);
 				pushDescriptors(recorder, commands, stack, targets, step, depth, distant);
 				// The screen and not the shadow map: Iris sizes a shadow composite's compute off
@@ -808,6 +887,8 @@ final class PackCompute implements AutoCloseable {
 			if (this.block != null) {
 				this.block.rotate();
 			}
+
+			return true;
 		}
 
 		private void compile(VulkanDevice vulkan) {
@@ -848,6 +929,7 @@ final class PackCompute implements AutoCloseable {
 			}
 
 			try (MemoryStack stack = MemoryStack.stackPush()) {
+				prepareEntries();
 				createLayout(vulkan, stack);
 				createPipeline(vulkan, stack);
 				createSharedBuffer(vulkan, stack);
@@ -1031,25 +1113,76 @@ final class PackCompute implements AutoCloseable {
 			return this.sharedBytes > 0L && SharedMemory.BLOCK.equals(name);
 		}
 
-		private void createLayout(VulkanDevice vulkan, MemoryStack stack) {
-			int count = Math.max(1, this.entries.size());
-			VkDescriptorSetLayoutBinding.Buffer bindings =
-					VkDescriptorSetLayoutBinding.calloc(this.entries.isEmpty() ? 0 : count, stack);
+		/** Pre-classifies descriptor bindings once at compile time to avoid regex and string parsing per dispatch. */
+		private void prepareEntries() {
+			SamplerPlan samplers = this.compute.loaded().samplers();
+			PreparedEntry[] result = new PreparedEntry[this.entries.size()];
+			boolean ubo = false;
+			int writtenMask = 0;
 			for (int i = 0; i < this.entries.size(); i++) {
 				ComputeShader.Binding entry = this.entries.get(i);
-				boolean storage = CustomImages.storage(entry.name())
-						|| StorageImages.storageBinding(entry.name())
-						|| COLOUR_IMAGE.matcher(entry.name()).matches();
-				int type;
+				String name = entry.name();
 				if (entry.buffer()) {
-					type = StorageBuffers.named(entry.name()) || servesShared(entry.name())
-							? VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-							: VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-				} else {
-					type = storage
+					EntryKind kind;
+					if (servesShared(name)) {
+						kind = EntryKind.SHARED_BUFFER;
+					} else if (StorageBuffers.named(name)) {
+						kind = EntryKind.STORAGE_BUFFER;
+					} else {
+						kind = EntryKind.UNIFORM_BUFFER;
+						ubo = true;
+					}
+					result[i] = new PreparedEntry(name, kind, -1, null);
+					continue;
+				}
+
+				SamplerPlan.Binding planBinding = samplers.binding(name);
+				OptionalInt imageIndex = TargetName.imageIndex(name);
+				if (imageIndex.isPresent()) {
+					int index = imageIndex.getAsInt();
+					if (index >= 0 && index < TargetName.MAX_TARGETS) {
+						writtenMask |= 1 << index;
+					}
+					result[i] = new PreparedEntry(name, EntryKind.COLOUR_IMAGE, index, planBinding);
+					continue;
+				}
+
+				OptionalInt targetIndex = TargetName.index(name);
+				if (targetIndex.isPresent()) {
+					result[i] = new PreparedEntry(name, EntryKind.COLORTEX, targetIndex.getAsInt(),
+							planBinding);
+					continue;
+				}
+
+				EntryKind kind = switch (SamplerPlan.classify(name)) {
+					case DEPTH -> EntryKind.DEPTH;
+					case DISTANT_DEPTH -> EntryKind.DISTANT_DEPTH;
+					case CENTER_DEPTH -> EntryKind.CENTER_DEPTH;
+					default -> EntryKind.OTHER_IMAGE;
+				};
+				result[i] = new PreparedEntry(name, kind, -1, planBinding);
+			}
+
+			this.prepared = result;
+			this.usesUniformBuffer = ubo;
+			this.writtenColourMask = writtenMask;
+		}
+
+		private void createLayout(VulkanDevice vulkan, MemoryStack stack) {
+			int count = Math.max(1, this.prepared.length);
+			VkDescriptorSetLayoutBinding.Buffer bindings =
+					VkDescriptorSetLayoutBinding.calloc(this.prepared.length == 0 ? 0 : count, stack);
+			for (int i = 0; i < this.prepared.length; i++) {
+				PreparedEntry entry = this.prepared[i];
+				int type = switch (entry.kind()) {
+					case SHARED_BUFFER, STORAGE_BUFFER -> VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+					case UNIFORM_BUFFER -> VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+					case COLOUR_IMAGE -> VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+					default -> (CustomImages.storage(entry.name())
+							|| StorageImages.storageBinding(entry.name()))
 							? VK12.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
 							: VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-				}
+				};
 				bindings.get(i).binding(i).descriptorType(type).descriptorCount(1)
 						.stageFlags(VK12.VK_SHADER_STAGE_COMPUTE_BIT);
 			}
@@ -1089,13 +1222,21 @@ final class PackCompute implements AutoCloseable {
 			VkComputePipelineCreateInfo.Buffer infos = VkComputePipelineCreateInfo.calloc(1, stack);
 			infos.put(0, pipelineInfo);
 			LongBuffer pipelinePtr = stack.callocLong(1);
+			long cache = VulkanPipelineCache.handle(vulkan.vkDevice());
 			VulkanUtils.crashIfFailure(vulkan,
-					VK12.vkCreateComputePipelines(vulkan.vkDevice(), 0L, infos, null, pipelinePtr),
+					VK12.vkCreateComputePipelines(vulkan.vkDevice(), cache, infos, null, pipelinePtr),
 					"compute pipeline");
+			if (cache != 0L) {
+				VulkanPipelineCache.markDirty();
+			}
 			this.pipeline = pipelinePtr.get(0);
 		}
 
 		private void writeBlock(PackValues values) {
+			if (!this.usesUniformBuffer) {
+				return;
+			}
+
 			int bytes = Math.max(16, this.uniforms.size());
 			if (this.block == null) {
 				this.block = new MappableRingBuffer(() -> "vitrail shadowcomp " + this.path,
@@ -1112,55 +1253,56 @@ final class PackCompute implements AutoCloseable {
 		private void pushDescriptors(VulkanCommandEncoder recorder, VkCommandBuffer commands,
 				MemoryStack stack, ColorTargets targets, TargetSchedule.Bound step,
 				GpuTextureView depth, GpuTextureView distant) {
-			if (this.entries.isEmpty()) {
+			if (this.prepared.length == 0) {
 				return;
 			}
 
-			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(this.entries.size(), stack);
-			for (int i = 0; i < this.entries.size(); i++) {
-				ComputeShader.Binding entry = this.entries.get(i);
+			SamplerPlan samplers = this.compute.loaded().samplers();
+			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(this.prepared.length, stack);
+			for (int i = 0; i < this.prepared.length; i++) {
+				PreparedEntry entry = this.prepared[i];
+				String name = entry.name();
 				VkWriteDescriptorSet write = writes.get(i).sType$Default();
 				write.dstBinding(i);
 				write.dstArrayElement(0);
 				write.descriptorCount(1);
-				if (entry.buffer()) {
-					if (servesShared(entry.name())) {
-						VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
-						bufferInfo.buffer(this.sharedBuffer);
-						bufferInfo.offset(0L);
-						bufferInfo.range(this.sharedBytes);
-						write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-						write.pBufferInfo(bufferInfo);
-						continue;
-					}
-
-					if (StorageBuffers.named(entry.name())) {
-						StorageBuffers.Bound bound = StorageBuffers.bound(entry.name());
-						if (bound == null) {
-							throw new IllegalStateException("Missing storage buffer " + entry.name());
-						}
-
-						VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
-						bufferInfo.buffer(bound.buffer());
-						bufferInfo.offset(0L);
-						bufferInfo.range(bound.range());
-						write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-						write.pBufferInfo(bufferInfo);
-						continue;
-					}
-
-					int bytes = Math.max(16, this.uniforms.size());
-					GpuBufferSlice slice = this.block.currentBuffer().slice(0, bytes);
+				if (entry.kind() == EntryKind.SHARED_BUFFER) {
 					VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
-					bufferInfo.buffer(((VulkanGpuBuffer) slice.buffer()).vkBuffer());
-					bufferInfo.offset(slice.offset());
-					bufferInfo.range(slice.length());
+					bufferInfo.buffer(this.sharedBuffer);
+					bufferInfo.offset(0L);
+					bufferInfo.range(this.sharedBytes);
+					write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+					write.pBufferInfo(bufferInfo);
+					continue;
+				}
+
+				if (entry.kind() == EntryKind.STORAGE_BUFFER) {
+					StorageBuffers.Bound bound = StorageBuffers.bound(name);
+					if (bound == null) {
+						throw new IllegalStateException("Missing storage buffer " + name);
+					}
+
+					VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
+					bufferInfo.buffer(bound.buffer());
+					bufferInfo.offset(0L);
+					bufferInfo.range(bound.range());
+					write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+					write.pBufferInfo(bufferInfo);
+					continue;
+				}
+
+				if (entry.kind() == EntryKind.UNIFORM_BUFFER) {
+					int bytes = Math.max(16, this.uniforms.size());
+					VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
+					bufferInfo.buffer(((VulkanGpuBuffer) this.block.currentBuffer()).vkBuffer());
+					bufferInfo.offset(0L);
+					bufferInfo.range(bytes);
 					write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 					write.pBufferInfo(bufferInfo);
 					continue;
 				}
 
-				StorageImages.Bound bound = StorageImages.bound(entry.name());
+				StorageImages.Bound bound = StorageImages.bound(name);
 				VkDescriptorImageInfo.Buffer imageInfo = VkDescriptorImageInfo.calloc(1, stack);
 
 				// A texture the pack ships answers here exactly as it answers a full screen pass:
@@ -1170,7 +1312,7 @@ final class PackCompute implements AutoCloseable {
 				// may lay a lookup table over the name of a real target for one stage, and reading
 				// the name first would hand the compute a copy of the scene as a lookup table.
 				ColorTargets.PackBinding supplied = bound == null
-						? targets.packTexture(this.textureStage, entry.name())
+						? targets.packTexture(this.textureStage, name)
 						: null;
 				if (supplied != null && supplied.view() instanceof VulkanGpuTextureView served) {
 					imageInfo.sampler(((VulkanGpuSampler) PackPass.sampler(supplied.repeat(),
@@ -1188,10 +1330,10 @@ final class PackCompute implements AutoCloseable {
 				// out of the frame. A file the pack does not ship and a picture refused at its header
 				// never land here: PackTextures hands their name back, as Iris does, and the colour
 				// target lookup below answers it like any other.
-				SamplerPlan.Binding taken = this.compute.loaded().samplers().binding(entry.name());
+				SamplerPlan.Binding taken = entry.binding();
 				if (bound == null && taken.kind() == SamplerPlan.Kind.PACK_TEXTURE && !taken.defaulted()
 						&& targets.black() instanceof VulkanGpuTextureView blank) {
-					imageInfo.sampler(samplerFor(targets, this.compute.loaded().samplers(), entry.name()));
+					imageInfo.sampler(samplerFor(targets, samplers, name));
 					imageInfo.imageView(blank.vkImageView());
 					imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 					write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -1199,8 +1341,8 @@ final class PackCompute implements AutoCloseable {
 					continue;
 				}
 
-				if (bound == null && step != null && colourTarget(write, imageInfo, entry.name(), targets,
-						this.compute.loaded().samplers(), step, this.program)) {
+				if (bound == null && step != null
+						&& colourTarget(write, imageInfo, entry, targets, samplers, step, this.program)) {
 					continue;
 				}
 
@@ -1212,14 +1354,14 @@ final class PackCompute implements AutoCloseable {
 					// depthtex1 to know where the sky ends. Ahead of the engine set below because
 					// that set carries no depth, and a name it did not carry threw on every
 					// dispatch, so the compute never ran and said so once.
-					GpuTextureView read = switch (SamplerPlan.classify(entry.name())) {
-						case DEPTH -> PackPass.depth(entry.name(), targets, depth);
-						case DISTANT_DEPTH -> PackPass.distant(entry.name(), targets, distant);
+					GpuTextureView read = switch (entry.kind()) {
+						case DEPTH -> PackPass.depth(name, targets, depth);
+						case DISTANT_DEPTH -> PackPass.distant(name, targets, distant);
 						case CENTER_DEPTH -> PackPass.centerDepth(targets);
 						default -> null;
 					};
 					if (read instanceof VulkanGpuTextureView served) {
-						imageInfo.sampler(samplerFor(targets, this.compute.loaded().samplers(), entry.name()));
+						imageInfo.sampler(samplerFor(targets, samplers, name));
 						imageInfo.imageView(served.vkImageView());
 						imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 						write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -1230,8 +1372,8 @@ final class PackCompute implements AutoCloseable {
 					// The samplers the engine serves every pack program, noisetex and the shadow
 					// set among them: shadowcomp reads them the way a composite does, and only a
 					// name neither the pack's images nor this set carries is a real miss.
-					if (engineView(targets, entry.name()) instanceof VulkanGpuTextureView served) {
-						imageInfo.sampler(samplerFor(targets, this.compute.loaded().samplers(), entry.name()));
+					if (engineView(targets, name) instanceof VulkanGpuTextureView served) {
+						imageInfo.sampler(samplerFor(targets, samplers, name));
 						imageInfo.imageView(served.vkImageView());
 						imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 						write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -1247,17 +1389,16 @@ final class PackCompute implements AutoCloseable {
 					// declaration the pass takes in its stride. The plan already worked out what
 					// colortex0 is for this program, standing overrides and all; a shadow compute
 					// has no such default and its plan carries none.
-					SamplerPlan.Binding byDefault =
-							this.compute.loaded().samplers().binding(entry.name());
-					if (byDefault.defaulted()) {
+					if (taken.defaulted()) {
 						String screen = TargetName.canonical(SamplerPlan.DEFAULT_TARGET);
 						// The colour target needs the step, its half being the pass's; the file the
 						// pack lays over the target does not, being one image whichever half the
 						// compute is dispatched on, so the second road is not held behind the first
 						// one's condition.
-						if (byDefault.kind() == SamplerPlan.Kind.COLORTEX && step != null
-								&& colourTarget(write, imageInfo, screen, targets,
-										this.compute.loaded().samplers(), step, this.program)) {
+						if (taken.kind() == SamplerPlan.Kind.COLORTEX && step != null
+								&& colourTargetByIndex(write, imageInfo, screen,
+										SamplerPlan.DEFAULT_TARGET, targets, samplers, step,
+										this.program)) {
 							continue;
 						}
 
@@ -1278,7 +1419,7 @@ final class PackCompute implements AutoCloseable {
 						// out of the frame instead would be this engine answering one declaration
 						// two ways.
 						if (targets.black() instanceof VulkanGpuTextureView blank) {
-							imageInfo.sampler(samplerFor(targets, this.compute.loaded().samplers(), entry.name()));
+							imageInfo.sampler(samplerFor(targets, samplers, name));
 							imageInfo.imageView(blank.vkImageView());
 							imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 							write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -1287,12 +1428,11 @@ final class PackCompute implements AutoCloseable {
 						}
 					}
 
-					throw new IllegalStateException("Missing storage image " + entry.name());
+					throw new IllegalStateException("Missing storage image " + name);
 				}
 
 				boolean storage = bound.storage();
-				imageInfo.sampler(storage ? 0L
-						: samplerFor(targets, this.compute.loaded().samplers(), entry.name()));
+				imageInfo.sampler(storage ? 0L : samplerFor(targets, samplers, name));
 				imageInfo.imageView(bound.view());
 				imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 				write.descriptorType(storage
@@ -1322,15 +1462,14 @@ final class PackCompute implements AutoCloseable {
 		 * @return whether the name was one, and the write filled
 		 */
 		private static boolean colourTarget(VkWriteDescriptorSet write,
-				VkDescriptorImageInfo.Buffer imageInfo, String name, ColorTargets targets,
+				VkDescriptorImageInfo.Buffer imageInfo, PreparedEntry entry, ColorTargets targets,
 				SamplerPlan samplers, TargetSchedule.Bound step, String program) {
-			Matcher image = COLOUR_IMAGE.matcher(name);
-			if (image.matches()) {
-				int index = Integer.parseInt(image.group(1));
+			if (entry.kind() == EntryKind.COLOUR_IMAGE) {
+				int index = entry.targetIndex();
 				TargetSurface surface = targets.surface(index, step.read(index));
 				if (surface == null || !surface.storage()
 						|| !(surface.storageView() instanceof VulkanGpuTextureView view)) {
-					throw new IllegalStateException(name + " is not a target created writable from "
+					throw new IllegalStateException(entry.name() + " is not a target created writable from "
 							+ "a compute");
 				}
 
@@ -1342,12 +1481,19 @@ final class PackCompute implements AutoCloseable {
 				return true;
 			}
 
-			OptionalInt index = TargetName.index(name);
-			if (index.isEmpty()) {
+			if (entry.kind() != EntryKind.COLORTEX) {
 				return false;
 			}
 
-			TargetSurface surface = targets.surface(index.getAsInt(), step.read(index.getAsInt()));
+			return colourTargetByIndex(write, imageInfo, entry.name(), entry.targetIndex(),
+					targets, samplers, step, program);
+		}
+
+		private static boolean colourTargetByIndex(VkWriteDescriptorSet write,
+				VkDescriptorImageInfo.Buffer imageInfo, String name, int index,
+				ColorTargets targets, SamplerPlan samplers, TargetSchedule.Bound step,
+				String program) {
+			TargetSurface surface = targets.surface(index, step.read(index));
 
 			// One black texel for a target this place never allocated, which is the answer a full
 			// screen pass gives the same name (PackPass.java:724). Throwing here took the whole
@@ -1371,9 +1517,9 @@ final class PackCompute implements AutoCloseable {
 			// pass reads the target at a lod. Iris has one texture with one set of parameters
 			// for both, so a compute and its pass sample it the same way.
 			boolean mipmaps = surface.chainWritten()
-					&& targets.lodReads(program).contains(index.getAsInt());
+					&& targets.lodReads(program).contains(index);
 			imageInfo.sampler(((VulkanGpuSampler) PackPass.sampler(false,
-					targets.filter(index.getAsInt()), mipmaps)).vkSampler());
+					targets.filter(index), mipmaps)).vkSampler());
 			imageInfo.imageView(view.vkImageView());
 			imageInfo.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 			write.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);

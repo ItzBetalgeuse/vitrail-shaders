@@ -632,6 +632,10 @@ public final class TerrainDraw {
 			return false;
 		}
 
+		if (!ShadowAmortisation.keepsDrawnMap() && shadow.hasKept()) {
+			shadow.releaseKept();
+		}
+
 		// A frame that puts the kept map back must not empty it first, and the emptying is deferred
 		// rather than encoded, so refusing it here is the whole of the refusal: the load-op the
 		// first pass would carry is what would wipe the restore, and it is armed by this line.
@@ -675,7 +679,7 @@ public final class TerrainDraw {
 	 * so a missing one would throw a second time from inside it and leave the stage half open.
 	 */
 	private boolean shadowsPrepared(GpuDevice device) {
-		for (TerrainPass pass : TerrainPass.values()) {
+		for (TerrainPass pass : PASSES) {
 			if (!pass.shadow()) {
 				continue;
 			}
@@ -715,7 +719,7 @@ public final class TerrainDraw {
 	 * compiled, which is what {@link #shadowsPrepared} settles before the stage opens.
 	 */
 	private boolean shadowsServed() {
-		for (TerrainPass pass : TerrainPass.values()) {
+		for (TerrainPass pass : PASSES) {
 			if (pass.shadow()) {
 				TerrainProgram program = this.programs.get(pass);
 				if (program == null || !program.servable()) {
@@ -726,6 +730,8 @@ public final class TerrainDraw {
 
 		return true;
 	}
+
+	private static final TerrainPass[] PASSES = TerrainPass.values();
 
 	/**
 	 * Draws one group of the shadow map, by running the caller back over the chunk renderer with the

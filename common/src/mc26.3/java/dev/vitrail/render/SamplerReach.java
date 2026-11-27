@@ -2,17 +2,10 @@ package dev.vitrail.render;
 
 import dev.vitrail.Vitrail;
 
-import com.mojang.renderpearl.backend.api.SpvModule;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.spvc.Spvc;
-import org.lwjgl.util.spvc.SpvcReflectedResource;
 
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -51,11 +44,11 @@ public final class SamplerReach {
 	private SamplerReach() {
 	}
 
-	/** A module this engine can hand the names its reflection is to leave out. */
+	/** A module whose sampled-image reflection should be restricted to statically active variables. */
 	public interface Narrowable {
 
-		/** The sampled images the reflection of this module leaves out, set once as it is made. */
-		void vitrail$unreached(Set<String> unreached);
+		/** Marks this module as a pack unit whose sampled-image descriptors should be narrowed. */
+		void vitrail$narrow();
 	}
 
 	/** The word a module store's key would carry, since the state decides the tables it stores. */
@@ -64,48 +57,64 @@ public final class SamplerReach {
 	}
 
 	/**
-	 * Reads what the module about to be made reaches, and hands it the names to leave out.
-	 *
-	 * @param filename the debug name the compile was given, which says whose module it is
-	 * @param spirv    the words the module is made of, read before the module owns them
-	 * @param module   the module just made from them
+	 * Marks a pack module so its lazy SPIRV-Cross reflection narrows sampled images directly on
+	 * the compiler instance {@code SPIRVModule.doReflection} already parses, avoiding a second
+	 * native parse of every SPIR-V binary.
 	 */
-	public static void narrow(String filename, ByteBuffer spirv, Object module) {
+	public static void narrow(String filename, Object module) {
 		if (DECLARED || !(module instanceof Narrowable narrowable) || !RawLocals.ours(filename)) {
 			return;
 		}
 
+		narrowable.vitrail$narrow();
+	}
+
+	/**
+	 * Counts declared sampled images in {@code resources} without allocating descriptor wrappers.
+	 * Records the module as walked even when it declares no sampled images.
+	 */
+	public static int countSampledImages(long resources) {
 		WALKED.incrementAndGet();
-		Set<String> unreached = unreached(spirv);
-		if (!unreached.isEmpty()) {
-			narrowable.vitrail$unreached(unreached);
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			PointerBuffer list = stack.callocPointer(1);
+			PointerBuffer count = stack.callocPointer(1);
+			if (Spvc.spvc_resources_get_resource_list_for_type(resources, SAMPLED_IMAGE, list,
+					count) != 0) {
+				return 0;
+			}
+
+			return (int) count.get(0);
 		}
 	}
 
 	/**
-	 * The descriptors of one type a module's reflection keeps: all of them but the sampled images
-	 * the module was handed as unreached.
+	 * Returns a SPIRV-Cross resource list restricted to active interface variables on the already
+	 * parsed {@code compiler}, or {@code fallbackResources} if the query fails.
 	 */
-	public static List<SpvModule.Reflection.Descriptor> keep(
-			List<SpvModule.Reflection.Descriptor> reflected, int type, Set<String> unreached) {
-		if (type != SAMPLED_IMAGE || unreached.isEmpty()) {
-			return reflected;
-		}
-
-		List<SpvModule.Reflection.Descriptor> kept = new ArrayList<>(reflected.size());
-		for (SpvModule.Reflection.Descriptor descriptor : reflected) {
-			if (!unreached.contains(descriptor.name())) {
-				kept.add(descriptor);
+	public static long activeResources(long compiler, long fallbackResources) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			PointerBuffer pointer = stack.callocPointer(1);
+			if (Spvc.spvc_compiler_get_active_interface_variables(compiler, pointer) != 0) {
+				return fallbackResources;
 			}
-		}
 
-		int gone = reflected.size() - kept.size();
+			long active = pointer.get(0);
+			if (Spvc.spvc_compiler_create_shader_resources_for_active_variables(compiler, pointer,
+					active) != 0) {
+				return fallbackResources;
+			}
+
+			return pointer.get(0);
+		}
+	}
+
+	/** Updates diagnostic counters for how many unreached sampled images were dropped. */
+	public static void record(int declared, int kept) {
+		int gone = declared - kept;
 		if (gone > 0) {
 			NARROWED.incrementAndGet();
 			DROPPED.addAndGet(gone);
 		}
-
-		return kept;
 	}
 
 	/**
@@ -133,91 +142,5 @@ public final class SamplerReach {
 		Vitrail.logger().info("Samplers bound from what a module reaches: {} dropped across {} of "
 						+ "the {} pack modules walked ({} modules built this load in all, the "
 						+ "game's and Sodium's among them)", dropped, narrowed, walked, compiled);
-	}
-
-	/**
-	 * The sampled images the module declares and never reaches.
-	 * <p>
-	 * Two readings of one module through one compiler: the resource list the game itself asks for,
-	 * then the same list restricted to the entry point's active interface variables. The second is
-	 * the module's static reach, which is what Vulkan means by a descriptor a shader uses and what
-	 * SPIRV-Cross carries into the shader it writes.
-	 * <p>
-	 * A failure at any step returns nothing to drop, so a module this cannot read keeps the layout
-	 * it would have had, which is the layout of every build before this one. Silently, and on
-	 * purpose: there is nothing to say about a module the reflection would not read twice that the
-	 * refusal it may earn on Apple will not say better.
-	 */
-	private static Set<String> unreached(ByteBuffer spirv) {
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			PointerBuffer pointer = stack.callocPointer(1);
-			if (Spvc.spvc_context_create(pointer) != 0) {
-				return Set.of();
-			}
-
-			long context = pointer.get(0);
-			try {
-				if (Spvc.spvc_context_parse_spirv(context, spirv.asIntBuffer(),
-						spirv.remaining() / 4, pointer) != 0) {
-					return Set.of();
-				}
-
-				long ir = pointer.get(0);
-				if (Spvc.spvc_context_create_compiler(context, 0, ir, 1, pointer) != 0) {
-					return Set.of();
-				}
-
-				long compiler = pointer.get(0);
-				if (Spvc.spvc_compiler_create_shader_resources(compiler, pointer) != 0) {
-					return Set.of();
-				}
-
-				List<String> declared = sampledImages(stack, pointer.get(0));
-				if (declared.isEmpty()) {
-					return Set.of();
-				}
-
-				if (Spvc.spvc_compiler_get_active_interface_variables(compiler, pointer) != 0) {
-					return Set.of();
-				}
-
-				long active = pointer.get(0);
-				if (Spvc.spvc_compiler_create_shader_resources_for_active_variables(compiler,
-						pointer, active) != 0) {
-					return Set.of();
-				}
-
-				Set<String> unreached = new HashSet<>(declared);
-				unreached.removeAll(sampledImages(stack, pointer.get(0)));
-
-				return unreached;
-			} finally {
-				Spvc.spvc_context_destroy(context);
-			}
-		}
-	}
-
-	private static List<String> sampledImages(MemoryStack stack, long resources) {
-		PointerBuffer list = stack.callocPointer(1);
-		PointerBuffer count = stack.callocPointer(1);
-		if (Spvc.spvc_resources_get_resource_list_for_type(resources, SAMPLED_IMAGE, list,
-				count) != 0) {
-			return List.of();
-		}
-
-		int found = (int) count.get(0);
-		if (found == 0) {
-			return List.of();
-		}
-
-		List<String> names = new ArrayList<>(found);
-		SpvcReflectedResource.Buffer reflected = SpvcReflectedResource.create(list.get(0), found);
-		for (int index = 0; index < found; index++) {
-			// The same string the game's own reflection puts on the record, taken from the same
-			// call, so the two spellings of one resource cannot differ.
-			names.add(reflected.get(index).nameString());
-		}
-
-		return names;
 	}
 }

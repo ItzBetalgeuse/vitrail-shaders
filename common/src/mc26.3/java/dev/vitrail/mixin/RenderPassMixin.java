@@ -43,12 +43,17 @@ public abstract class RenderPassMixin {
 
 	@ModifyVariable(method = "setPipeline", at = @At("HEAD"), argsOnly = true, require = 1)
 	private CompiledRenderPipeline vitrail$particlePipeline(CompiledRenderPipeline compiled) {
+		RenderPass self = (RenderPass) (Object) this;
+		if (!ParticleDraw.active(self)) {
+			return compiled;
+		}
+
 		RenderPipeline game = GraphicsApi.descriptionOf(compiled);
 		if (game == null) {
 			return compiled;
 		}
 
-		RenderPipeline chosen = ParticleDraw.pipeline((RenderPass) (Object) this, game);
+		RenderPipeline chosen = ParticleDraw.pipeline(self, game);
 		if (chosen == game) {
 			return compiled;
 		}

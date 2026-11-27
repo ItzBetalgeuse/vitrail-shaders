@@ -79,6 +79,7 @@
 		"VulkanDeviceMixin",
 		"VulkanGpuTextureViewMixin",
 		"VulkanQueueSubmitMixin",
+		"access.VulkanRenderPassAccessor",
 		"VulkanRenderPassMixin",
 		"VulkanRenderPipelineMixin",
 		"WeatherEffectRendererMixin"

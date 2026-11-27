@@ -50,6 +50,11 @@ public final class TransferProbe {
 	private TransferProbe() {
 	}
 
+	/** Fast check for callers to avoid fetching pass state when the probe is not armed. */
+	public static boolean active() {
+		return armed();
+	}
+
 	/**
 	 * One call reaching the Vulkan encoder.
 	 *

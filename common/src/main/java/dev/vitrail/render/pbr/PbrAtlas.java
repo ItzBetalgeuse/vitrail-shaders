@@ -14,7 +14,6 @@ import net.minecraft.client.resources.metadata.animation.AnimationMetadataSectio
 import net.minecraft.client.resources.metadata.animation.FrameSize;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.Resource;
-import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.ARGB;
 
 import java.io.IOException;
@@ -45,9 +44,8 @@ import java.util.Optional;
  */
 final class PbrAtlas implements AutoCloseable {
 
-	/** Sampled, cleared, and written a rectangle at a time. Nothing ever draws into one of these. */
-	private static final int USAGE = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING
-			| GpuTexture.USAGE_RENDER_ATTACHMENT;
+	/** Sampled and uploaded one mip level at a time. Nothing ever draws into one of these. */
+	private static final int USAGE = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING;
 
 	/**
 	 * The atlas this one follows, held to answer whether a pass drawing with a given image is the
@@ -78,7 +76,8 @@ final class PbrAtlas implements AutoCloseable {
 	 *                specular map is reduced and how it is filtered
 	 */
 	static PbrAtlas read(Identifier atlas, GpuTexture base,
-			Collection<TextureAtlasSprite> sprites, ResourceManager resources, boolean labPbr) {
+			Collection<TextureAtlasSprite> sprites, Map<Identifier, Resource> resources,
+			boolean labPbr) {
 		PbrAtlas built = new PbrAtlas(base);
 
 		try {
@@ -105,6 +104,10 @@ final class PbrAtlas implements AutoCloseable {
 
 	/** Whether these maps belong to the image a pass is drawing with. */
 	@SuppressWarnings("ReferenceEquality")
+	GpuTexture base() {
+		return this.base;
+	}
+
 	boolean follows(GpuTextureView atlas) {
 		return atlas != null && atlas.texture() == this.base;
 	}
@@ -125,7 +128,7 @@ final class PbrAtlas implements AutoCloseable {
 	 * an ordinary install from paying an atlas of memory for two images of nothing.
 	 */
 	private void fill(Identifier atlas, PbrMap map, Collection<TextureAtlasSprite> sprites,
-			ResourceManager resources, boolean labPbr) {
+			Map<Identifier, Resource> resources, boolean labPbr) {
 		int width = this.base.getWidth(0);
 		int height = this.base.getHeight(0);
 		int levels = this.base.getMipLevels();
@@ -150,16 +153,23 @@ final class PbrAtlas implements AutoCloseable {
 			this.views.put(map, device.createTextureView(texture));
 
 			CommandEncoder encoder = device.createCommandEncoder();
-			// Every level of the chain and not only the base: the backend's clear takes a level count
-			// of the whole texture, VulkanCommandEncoder:350-359. This is what a sprite with no map
-			// of its own reads, and it has to reach the levels too, since a chain whose tail was
-			// never written holds whatever the driver left there rather than a coarser image.
-			encoder.clearColorTexture(texture, map.missing());
+			// Composite every sprite into one CPU image per mip level, initialised to the missing
+			// value, and upload one full image per level rather than one writeToTexture per sprite:
+			// each writeToTexture on this backend stages a transfer and appends a full memory barrier.
+			int missing = map.missingArgb();
+			for (int level = 0; level < levels; level++) {
+				int levelWidth = Math.max(1, width >> level);
+				int levelHeight = Math.max(1, height >> level);
+				try (NativeImage composite = new NativeImage(levelWidth, levelHeight, false)) {
+					fillImage(composite, missing);
+					for (Sprite sprite : found) {
+						NativeImage tile = sprite.levels()[level];
+						copyInto(tile, composite, sprite.x() >> level, sprite.y() >> level);
+						tile.close();
+						sprite.levels()[level] = null;
+					}
 
-			for (Sprite sprite : found) {
-				for (int level = 0; level < levels; level++) {
-					encoder.writeToTexture(texture, sprite.levels()[level], level, 0,
-							sprite.x() >> level, sprite.y() >> level);
+					encoder.writeToTexture(texture, composite, level, 0, 0, 0);
 				}
 			}
 
@@ -181,24 +191,24 @@ final class PbrAtlas implements AutoCloseable {
 	 * @param width  the atlas width, which is what turns the sprite's first texture coordinate back
 	 *               into the padding it was built from
 	 */
-	private static Sprite read(TextureAtlasSprite sprite, PbrMap map, ResourceManager resources,
-			boolean labPbr, int levels, int width) {
+	private static Sprite read(TextureAtlasSprite sprite, PbrMap map,
+			Map<Identifier, Resource> resources, boolean labPbr, int levels, int width) {
 		Identifier location = location(sprite.contents().name(), map);
-		Optional<Resource> resource = resources.getResource(location);
-		if (resource.isEmpty()) {
+		Resource resource = resources.get(location);
+		if (resource == null) {
 			return null;
 		}
 
 		NativeImage image = null;
 		FrameSize frame;
 		try {
-			try (InputStream stream = resource.get().open()) {
+			try (InputStream stream = resource.open()) {
 				image = NativeImage.read(stream);
 			}
 
 			// The first frame and not the image: a map beside an animated sprite is as tall as its
 			// albedo is, and the whole strip scaled onto one sprite would be a smear of every frame.
-			Optional<AnimationMetadataSection> animation = resource.get().metadata()
+			Optional<AnimationMetadataSection> animation = resource.metadata()
 					.getSection(AnimationMetadataSection.TYPE);
 			NativeImage read = image;
 			frame = animation
@@ -241,7 +251,9 @@ final class PbrAtlas implements AutoCloseable {
 		int targetHeight = sprite.contents().height();
 
 		NativeImage first = crop(image, frame.width(), frame.height());
-		image.close();
+		if (first != image) {
+			image.close();
+		}
 
 		NativeImage sized = scale(first, target, targetHeight);
 		if (sized != first) {
@@ -300,7 +312,7 @@ final class PbrAtlas implements AutoCloseable {
 	/** The top left frame of a strip, or the image itself when it is one frame. */
 	private static NativeImage crop(NativeImage image, int width, int height) {
 		if (image.getWidth() == width && image.getHeight() == height) {
-			return image.mappedCopy(pixel -> pixel);
+			return image;
 		}
 
 		NativeImage frame = new NativeImage(width, height, false);
@@ -451,11 +463,33 @@ final class PbrAtlas implements AutoCloseable {
 	 * chain is dropped to whatever the smallest sprite dimension allows rather than breaking that
 	 * ({@code SpriteLoader.java:71-79}).
 	 */
+	private static void fillImage(NativeImage image, int argb) {
+		int width = image.getWidth();
+		int height = image.getHeight();
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++) {
+				image.setPixel(x, y, argb);
+			}
+		}
+	}
+
+	private static void copyInto(NativeImage from, NativeImage into, int dstX, int dstY) {
+		int width = Math.min(from.getWidth(), into.getWidth() - dstX);
+		int height = Math.min(from.getHeight(), into.getHeight() - dstY);
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++) {
+				into.setPixel(dstX + x, dstY + y, from.getPixel(x, y));
+			}
+		}
+	}
+
 	private record Sprite(int x, int y, NativeImage[] levels) {
 
 		void close() {
 			for (NativeImage level : this.levels) {
-				level.close();
+				if (level != null) {
+					level.close();
+				}
 			}
 		}
 	}

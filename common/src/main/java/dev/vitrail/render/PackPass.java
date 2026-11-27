@@ -127,20 +127,11 @@ final class PackPass {
 	 */
 	private final List<SamplerPlan.Binding> samplerBindings;
 
-	/**
-	 * For each of {@link #samplers}, what the pack supplies under that name, or null for every
-	 * other kind of binding and for a name the pack took over with nothing behind it. Settled
-	 * with the plan for the same reason as {@link #samplerBindings}: the resolution walked the
-	 * pack's texture directives by name per sampler, per pass and per frame, and only the view
-	 * behind the image can move.
-	 */
-	private final List<ColorTargets.PackSource> packSources;
+	/** Precomputed per-sampler metadata so bindSamplers avoids per-frame parsing and map lookups. */
+	private final Sampled[] bound;
 
 	private final List<String> storage;
 	private final List<LodRead> lodReads;
-
-	/** The targets of {@link #lodReads}, for the binding to answer one name at a time. */
-	private final Set<Integer> lodTargets;
 
 	/**
 	 * The schedule's step for this pass, or null where the schedule names none, for the computes
@@ -212,27 +203,36 @@ final class PackPass {
 			Vitrail.logger().warn("{} is not drawn: it reads {} through a view this device cannot "
 					+ "sample and store in that format", this.path, this.unusableViews);
 		}
-		List<ColorTargets.PackSource> sources = new ArrayList<>();
+		this.storage = loaded.storageBlocks().stream()
+				.distinct()
+				.filter(StorageBuffers::named)
+				.toList();
+		this.lodReads = lodReadsOf(program, loaded, targets);
+		Set<Integer> lodTargets = this.lodReads.stream().map(LodRead::target).collect(Collectors.toSet());
+		this.step = targets.schedule().step(program).orElse(null);
+
+		Sampled[] bound = new Sampled[this.samplers.size()];
 		for (int at = 0; at < this.samplers.size(); at++) {
+			String sampler = this.samplers.get(at);
 			SamplerPlan.Binding binding = this.samplerBindings.get(at);
 			// A name that took the default is looked up under colortex0 and not under itself: the
 			// pack wrote the directive against the target, and the name only reaches the file
 			// because it landed on the same texture unit.
 			String named = binding.defaulted()
 					? TargetName.canonical(SamplerPlan.DEFAULT_TARGET)
-					: this.samplers.get(at);
-			sources.add(binding.kind() == SamplerPlan.Kind.PACK_TEXTURE
+					: sampler;
+			ColorTargets.PackSource packSource = binding.kind() == SamplerPlan.Kind.PACK_TEXTURE
 					? targets.packSource(this.textureStage, named)
-					: null);
+					: null;
+			int colorImageIndex = TargetName.imageIndex(sampler).orElse(-1);
+			boolean withoutTranslucents = binding.kind() == SamplerPlan.Kind.SHADOW_DEPTH
+					&& loaded.samplers().withoutTranslucents(binding.sampler());
+			boolean lodTarget = binding.kind() == SamplerPlan.Kind.COLORTEX
+					&& lodTargets.contains(binding.index());
+			bound[at] = new Sampled(sampler, binding, packSource, colorImageIndex,
+					withoutTranslucents, lodTarget);
 		}
-		this.packSources = Collections.unmodifiableList(sources);
-		this.storage = loaded.storageBlocks().stream()
-				.distinct()
-				.filter(StorageBuffers::named)
-				.toList();
-		this.lodReads = lodReadsOf(program, loaded, targets);
-		this.lodTargets = this.lodReads.stream().map(LodRead::target).collect(Collectors.toSet());
-		this.step = targets.schedule().step(program).orElse(null);
+		this.bound = bound;
 
 		if (this.attachments.size() > MAX_ATTACHMENTS) {
 			throw new IllegalStateException(this.path + " writes " + this.attachments.size()
@@ -323,6 +323,47 @@ final class PackPass {
 	}
 
 	/**
+	 * Pipeline compiled ahead of time on {@link FamilyWarmup}'s compile pool, waiting for the
+	 * render thread to adopt it in {@link #compile(GpuDevice)}.
+	 */
+	private AheadCompiler.Ahead ahead;
+	private boolean discarded;
+
+	boolean warmAhead(AheadCompiler compiler) {
+		synchronized (this) {
+			if (this.discarded || this.ahead != null || GraphicsApi.held(this.pipeline) != null) {
+				return false;
+			}
+		}
+
+		AheadCompiler.Ahead built;
+		try {
+			built = compiler.build(this.pipeline, this.source);
+		} catch (AheadCompiler.Refused e) {
+			Vitrail.logger().info("{} stays for render-thread compile: {}", this.path, e.getMessage());
+			return false;
+		}
+
+		synchronized (this) {
+			if (this.discarded || this.ahead != null || GraphicsApi.held(this.pipeline) != null) {
+				built.destroy();
+				return false;
+			}
+
+			this.ahead = built;
+			return true;
+		}
+	}
+
+	synchronized void discardAhead() {
+		this.discarded = true;
+		if (this.ahead != null) {
+			this.ahead.destroy();
+			this.ahead = null;
+		}
+	}
+
+	/**
 	 * Compiles this program's pipeline if the device has not got it, and hands back what the cache
 	 * now holds for it.
 	 * <p>
@@ -333,6 +374,15 @@ final class PackPass {
 	 * rebuilt from the game's own shader sources, which do not contain a line of this pack.
 	 */
 	CompiledRenderPipeline compile(GpuDevice device) {
+		AheadCompiler.Ahead ready;
+		synchronized (this) {
+			ready = this.ahead;
+			this.ahead = null;
+		}
+		if (ready != null && !ready.adopt(device, this.pipeline)) {
+			ready.destroy();
+		}
+
 		return GraphicsApi.compile(device, this.pipeline, this.source);
 	}
 
@@ -634,15 +684,14 @@ final class PackPass {
 	 */
 	private boolean bindSamplers(RenderPass pass, ColorTargets targets, GpuTextureView depthView,
 			GpuTextureView distantView) {
-		for (int at = 0; at < this.samplers.size(); at++) {
-			String sampler = this.samplers.get(at);
-			SamplerPlan.Binding binding = this.samplerBindings.get(at);
+		for (Sampled one : this.bound) {
+			String sampler = one.name;
+			SamplerPlan.Binding binding = one.binding;
 			// An imageStore from a vertex or fragment stage writes the same half that a compute
 			// hanging off this pass would write. A final has no step, so it uses the frame's
 			// ending side. The descriptor mixins turn this binding into a storage image.
-			var image = TargetName.imageIndex(sampler);
-			if (image.isPresent()) {
-				int index = image.getAsInt();
+			if (one.colorImageIndex >= 0) {
+				int index = one.colorImageIndex;
 				TargetSchedule.Side side = this.step == null
 						? (targets.schedule().flippedAtEnd().contains(index)
 								? TargetSchedule.Side.ALT : TargetSchedule.Side.MAIN)
@@ -668,7 +717,7 @@ final class PackPass {
 			// A texture the pack ships answers all three questions at once, and they are one
 			// answer: which image, how it is filtered, and how it is addressed outside zero to one
 			// are all the pack's to say, in the same directive and the same .mcmeta beside it.
-			ColorTargets.PackSource source = this.packSources.get(at);
+			ColorTargets.PackSource source = one.packSource;
 			GpuTextureView supplied = source == null ? null : targets.packView(source.image());
 
 			// Resolved once for the view and the chain below, which used to be two walks of the
@@ -691,7 +740,7 @@ final class PackPass {
 				// and the light". Black would put the world in its own shadow. In a depth format
 				// first, because a comparison sampler is only defined against one; the RGBA white
 				// stays as the answer of last resort for the frames before the constants exist.
-				case SHADOW_DEPTH -> or(this.loaded.samplers().withoutTranslucents(binding.sampler())
+				case SHADOW_DEPTH -> or(one.withoutTranslucents
 						? targets.shadow().depthWithoutTranslucents()
 						: targets.shadow().depth(),
 						or(ConstantTextures.farPlaneIfReady(), targets.white()));
@@ -763,8 +812,7 @@ final class PackPass {
 			FilterMode filter = supplied != null ? source.filter() : switch (binding.kind()) {
 				case COLORTEX -> targets.filter(binding.index());
 				case NOISE, SHADOW_COLOUR -> FilterMode.LINEAR;
-				case SHADOW_DEPTH -> targets.shadow()
-						.depthFilter(this.loaded.samplers().withoutTranslucents(binding.sampler()));
+				case SHADOW_DEPTH -> targets.shadow().depthFilter(one.withoutTranslucents);
 				case CUSTOM_IMAGE -> customImageFilter(sampler);
 				default -> FilterMode.NEAREST;
 			};
@@ -792,10 +840,8 @@ final class PackPass {
 			// for the whole frame that follows, so there is no moment of a frame it could belong
 			// to instead.
 			boolean mipmaps = binding.kind() == SamplerPlan.Kind.SHADOW_DEPTH
-					? targets.shadow().depthMipmapped(
-							this.loaded.samplers().withoutTranslucents(binding.sampler()))
-					: surface != null && surface.chainWritten()
-							&& this.lodTargets.contains(binding.index());
+					? targets.shadow().depthMipmapped(one.withoutTranslucents)
+					: surface != null && surface.chainWritten() && one.lodTarget;
 
 			// The noise image repeats and everything else clamps, which is Iris's choice and not a
 			// taste: a pack indexes noisetex with coordinates of its own, in texels and well past
@@ -810,6 +856,11 @@ final class PackPass {
 		}
 
 		return true;
+	}
+
+	private record Sampled(String name, SamplerPlan.Binding binding,
+			ColorTargets.PackSource packSource, int colorImageIndex, boolean withoutTranslucents,
+			boolean lodTarget) {
 	}
 
 	/**

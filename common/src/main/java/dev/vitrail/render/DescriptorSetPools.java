@@ -12,7 +12,9 @@ import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
 import java.nio.LongBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The descriptor pools {@link WideSamplerSets} allocates from, one list of them per submit slot of
@@ -39,26 +41,28 @@ import java.util.List;
 public final class DescriptorSetPools {
 
 	/** Sets one pool holds; each descriptor type gets this many times what the set that opened it needs. */
-	private static final int SETS_PER_POOL = 64;
+	private static final int SETS_PER_POOL = 256;
 
 	/** Every core descriptor type is below this, the input attachment being the last at ten. */
 	private static final int TYPES = VK10.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1;
 
 	private final VulkanDevice device;
 
-	private final List<List<Long>> slots = new ArrayList<>();
-
-	/** Per slot, the pool the next allocation tries first; the ones before it ran out this turn. */
-	private final int[] cursors;
+	/**
+	 * Per submit slot, one pool list per descriptor set layout. Keeping layouts separate stops a
+	 * pool sized for one descriptor mix (e.g. UBO + samplers) from being abandoned on
+	 * {@code VK_ERROR_OUT_OF_POOL_MEMORY} the moment a pass with another mix (e.g. storage images
+	 * or buffers) allocates in the same frame.
+	 */
+	private final List<Map<Long, Bucket>> slots = new ArrayList<>();
 
 	/**
-	 * @param slots how many submit slots the encoder turns over, one list of pools each
+	 * @param slots how many submit slots the encoder turns over, one layout table each
 	 */
 	public DescriptorSetPools(VulkanDevice device, int slots) {
 		this.device = device;
-		this.cursors = new int[slots];
 		for (int i = 0; i < slots; i++) {
-			this.slots.add(new ArrayList<>());
+			this.slots.add(new HashMap<>());
 		}
 	}
 
@@ -68,19 +72,19 @@ public final class DescriptorSetPools {
 	 * @param writes the writes the set is about to be given, which size a pool created for it
 	 */
 	public long allocate(int slot, long setLayout, VkWriteDescriptorSet.Buffer writes) {
-		List<Long> pools = this.slots.get(slot);
+		Bucket bucket = this.slots.get(slot).computeIfAbsent(setLayout, key -> new Bucket());
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			LongBuffer set = stack.callocLong(1);
 			VkDescriptorSetAllocateInfo info = VkDescriptorSetAllocateInfo.calloc(stack)
 					.sType$Default()
 					.pSetLayouts(stack.longs(setLayout));
 			while (true) {
-				boolean fresh = this.cursors[slot] == pools.size();
+				boolean fresh = bucket.cursor == bucket.pools.size();
 				if (fresh) {
-					pools.add(create(writes));
+					bucket.pools.add(create(writes));
 				}
 
-				info.descriptorPool(pools.get(this.cursors[slot]));
+				info.descriptorPool(bucket.pools.get(bucket.cursor));
 				int result = VK10.vkAllocateDescriptorSets(this.device.vkDevice(), info, set);
 				if (result == VK10.VK_SUCCESS) {
 					return set.get(0);
@@ -96,30 +100,42 @@ public final class DescriptorSetPools {
 					throw new IllegalStateException(VulkanUtils.resultToString(result) + ": " + message);
 				}
 
-				this.cursors[slot]++;
+				bucket.cursor++;
 			}
 		}
 	}
 
 	/** Hands every set of the slot back, once the submission that last recorded in it is done. */
 	public void reset(int slot) {
-		for (long pool : this.slots.get(slot)) {
-			VK10.vkResetDescriptorPool(this.device.vkDevice(), pool, 0);
-		}
+		for (Bucket bucket : this.slots.get(slot).values()) {
+			for (long pool : bucket.pools) {
+				VK10.vkResetDescriptorPool(this.device.vkDevice(), pool, 0);
+			}
 
-		this.cursors[slot] = 0;
+			bucket.cursor = 0;
+		}
 	}
 
 	/** Destroys every pool, once the device has gone idle and before it is destroyed. */
 	public void destroy() {
-		for (int slot = 0; slot < this.slots.size(); slot++) {
-			for (long pool : this.slots.get(slot)) {
-				VK10.vkDestroyDescriptorPool(this.device.vkDevice(), pool, null);
+		for (Map<Long, Bucket> buckets : this.slots) {
+			for (Bucket bucket : buckets.values()) {
+				for (long pool : bucket.pools) {
+					VK10.vkDestroyDescriptorPool(this.device.vkDevice(), pool, null);
+				}
+
+				bucket.pools.clear();
+				bucket.cursor = 0;
 			}
 
-			this.slots.get(slot).clear();
-			this.cursors[slot] = 0;
+			buckets.clear();
 		}
+	}
+
+	private static final class Bucket {
+
+		private final List<Long> pools = new ArrayList<>();
+		private int cursor;
 	}
 
 	/** A pool for {@link #SETS_PER_POOL} sets carrying the descriptors those writes carry. */

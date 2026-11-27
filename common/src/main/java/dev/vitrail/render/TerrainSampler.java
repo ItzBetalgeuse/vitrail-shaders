@@ -58,6 +58,9 @@ public final class TerrainSampler {
 	 */
 	private static volatile boolean breaksAnisotropy;
 
+	private static int lastAnisotropy = -1;
+	private static GpuSampler lastSampler;
+
 	private TerrainSampler() {
 	}
 
@@ -90,10 +93,17 @@ public final class TerrainSampler {
 				? minecraft.options.maxAnisotropyValue()
 				: 1;
 
-		return BY_ANISOTROPY.computeIfAbsent(anisotropy, asked ->
+		if (anisotropy == lastAnisotropy && lastSampler != null) {
+			return lastSampler;
+		}
+
+		GpuSampler sampler = BY_ANISOTROPY.computeIfAbsent(anisotropy, asked ->
 				RenderSystem.getDevice().createSampler(AddressMode.CLAMP_TO_EDGE,
 						AddressMode.CLAMP_TO_EDGE, FilterMode.NEAREST, FilterMode.NEAREST, asked,
 						OptionalDouble.empty()));
+		lastAnisotropy = anisotropy;
+		lastSampler = sampler;
+		return sampler;
 	}
 
 	/**
@@ -103,6 +113,8 @@ public final class TerrainSampler {
 	 * nothing else would ever drop these.
 	 */
 	public static void release() {
+		lastAnisotropy = -1;
+		lastSampler = null;
 		BY_ANISOTROPY.values().forEach(GpuSampler::close);
 		BY_ANISOTROPY.clear();
 	}

@@ -57,13 +57,33 @@ public final class PackNames {
 			return spirv;
 		}
 
-		ByteBuffer stripped = MemoryUtil.memCalloc(result.words().length * 4);
+		ByteBuffer stripped = MemoryUtil.memAlloc(result.words().length * 4);
 		stripped.order(ByteOrder.nativeOrder()).asIntBuffer().put(result.words());
 		MemoryUtil.memFree(spirv);
 		STRIPPED.incrementAndGet();
 		NAMES.addAndGet(result.dropped());
 
 		return stripped;
+	}
+
+	/**
+	 * Strips non-external debug names directly on an already-decoded SPIR-V word array so
+	 * {@link RawLocals#patchAll} can combine zeroing and name stripping in a single native copy.
+	 */
+	static int[] stripWords(String filename, int[] words) {
+		if (ShaderDebugInfo.asked() || !RawLocals.ours(filename)) {
+			return words;
+		}
+
+		WALKED.incrementAndGet();
+		DebugNames.Result result = DebugNames.strip(words);
+		if (!result.changed()) {
+			return words;
+		}
+
+		STRIPPED.incrementAndGet();
+		NAMES.addAndGet(result.dropped());
+		return result.words();
 	}
 
 	/**

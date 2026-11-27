@@ -120,14 +120,33 @@ public abstract class SkyRendererMixin {
 	private RenderPass vitrail$skyPass(CommandEncoder encoder, Supplier<String> label,
 			GpuTextureView colour, Optional<?> clearColour, @Nullable GpuTextureView depth,
 			OptionalDouble clearDepth, Operation<RenderPass> original) {
-		RenderPass first = original.call(encoder, label, colour, clearColour, depth, clearDepth);
 		if (!SkyDraw.serves()) {
-			return first;
+			return original.call(encoder, label, colour, clearColour, depth, clearDepth);
 		}
 
-		// Opened again with nothing emptied, which is what the first opening did too.
-		return LevelPass.open(first, colour, depth, () -> original.call(encoder, label, colour,
-				Optional.empty(), depth, OptionalDouble.empty()));
+		Supplier<RenderPass> opener = () -> original.call(encoder, label, colour,
+				Optional.empty(), depth, OptionalDouble.empty());
+		if (clearColour.isEmpty() && clearDepth.isEmpty()) {
+			return LevelPass.openLazy(colour, depth, opener);
+		}
+
+		RenderPass first = original.call(encoder, label, colour, clearColour, depth, clearDepth);
+		return LevelPass.open(first, colour, depth, opener);
+	}
+
+	/**
+	 * Skips eager {@code bindDefaultUniforms} on a lazy {@link LevelPass} so the vanilla sky pass
+	 * stays unopened when Vitrail serves every sky piece; {@code LevelPass.real()} binds defaults
+	 * automatically if a vanilla piece ever draws into it.
+	 */
+	@WrapOperation(method = "render", require = 1,
+			at = @At(value = "INVOKE",
+					target = "Lcom/mojang/blaze3d/systems/RenderSystem;bindDefaultUniforms("
+							+ "Lcom/mojang/renderpearl/api/commands/RenderPass;)V"))
+	private void vitrail$deferSkyDefaultUniforms(RenderPass pass, Operation<Void> original) {
+		if (!(pass instanceof LevelPass) || LevelPass.holding()) {
+			original.call(pass);
+		}
 	}
 
 	/**

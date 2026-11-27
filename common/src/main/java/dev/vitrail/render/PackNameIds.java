@@ -52,6 +52,11 @@ public final class PackNameIds {
 
 	private static volatile NameIds items = NameIds.empty();
 
+	/** Precomputed special entity ids for the active pack, avoiding per-entity string lookups. */
+	private static volatile int currentPlayerId = NameIds.NONE;
+	private static volatile int convertingVillagerId = NameIds.NONE;
+	private static volatile int flameId;
+
 	/** What a cache answers for a key nobody asked about yet, and never a pack's own number. */
 	private static final int UNASKED = Integer.MIN_VALUE;
 
@@ -76,26 +81,29 @@ public final class PackNameIds {
 	static void install(NameIds entityIds, NameIds itemIds) {
 		entities = entityIds;
 		items = itemIds;
+		currentPlayerId = entityIds.id(CURRENT_PLAYER.toString());
+		convertingVillagerId = entityIds.id(CONVERTING_VILLAGER.toString());
+		flameId = id(entityIds, ENTITY_FLAME);
 		byType = emptyCache();
 		byName = emptyCache();
 	}
 
 	/** Whether the pack named the camera's own player, which is what makes that case worth asking. */
 	public static boolean namesCurrentPlayer() {
-		return entities.id(CURRENT_PLAYER.toString()) != NameIds.NONE;
+		return currentPlayerId != NameIds.NONE;
 	}
 
 	/** The same for a zombie villager being cured, which Iris also asks before looking. */
 	public static boolean namesConvertingVillager() {
-		return entities.id(CONVERTING_VILLAGER.toString()) != NameIds.NONE;
+		return convertingVillagerId != NameIds.NONE;
 	}
 
 	public static int currentPlayer() {
-		return entities.id(CURRENT_PLAYER.toString());
+		return currentPlayerId;
 	}
 
 	public static int convertingVillager() {
-		return entities.id(CONVERTING_VILLAGER.toString());
+		return convertingVillagerId;
 	}
 
 	/**
@@ -104,7 +112,7 @@ public final class PackNameIds {
 	 * the flame is no kind of entity and has nothing to fall back on.
 	 */
 	public static int flame() {
-		return id(entities, ENTITY_FLAME);
+		return flameId;
 	}
 
 	/**

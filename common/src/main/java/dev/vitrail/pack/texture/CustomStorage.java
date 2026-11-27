@@ -2,6 +2,7 @@ package dev.vitrail.pack.texture;
 
 import dev.vitrail.pack.model.BufferObject;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -19,6 +20,9 @@ public final class CustomStorage {
 
 	private static volatile BufferObject.Reading declared = BufferObject.Reading.empty();
 
+	/** Precomputed name -> index map from {@link #declared}, avoiding per-descriptor scans. */
+	private static volatile Map<String, Integer> declaredByName = Map.of();
+
 	/**
 	 * The block names the pack's own programs declare, which is the one half of this class that does
 	 * not replace itself. {@link #install} hands the whole of {@link #declared} over at each load,
@@ -34,6 +38,12 @@ public final class CustomStorage {
 	/** Records the live {@code bufferObject.N} lines of the pack about to be translated. */
 	public static void install(BufferObject.Reading reading) {
 		declared = reading;
+		Map<String, Integer> byName = new HashMap<>();
+		for (BufferObject buffer : reading.buffers()) {
+			buffer.name().ifPresent(name -> byName.putIfAbsent(name, buffer.index()));
+		}
+
+		declaredByName = byName.isEmpty() ? Map.of() : Map.copyOf(byName);
 	}
 
 	/**
@@ -47,6 +57,7 @@ public final class CustomStorage {
 	 */
 	public static void clear() {
 		declared = BufferObject.Reading.empty();
+		declaredByName = Map.of();
 		bindings.clear();
 	}
 
@@ -84,13 +95,12 @@ public final class CustomStorage {
 
 	/** The {@code bufferObject} index this GLSL name maps to, or {@code -1}. */
 	public static int indexOf(String name) {
-		for (BufferObject buffer : declared.buffers()) {
-			if (buffer.name().filter(name::equals).isPresent()) {
-				return buffer.index();
-			}
+		Integer index = declaredByName.get(name);
+		if (index != null) {
+			return index;
 		}
 
-		Integer index = bindings.get(name);
+		index = bindings.get(name);
 		return index == null ? -1 : index;
 	}
 }

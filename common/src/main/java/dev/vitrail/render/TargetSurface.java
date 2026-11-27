@@ -29,12 +29,17 @@ final class TargetSurface implements AutoCloseable {
 	private static final int USAGE = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_COPY_SRC
 			| GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_RENDER_ATTACHMENT;
 
+	/** Read-only sampled textures uploaded once (LUTs, noise): no attachment or copy-src overhead. */
+	private static final int SAMPLED_ONLY_USAGE = GpuTexture.USAGE_COPY_DST
+			| GpuTexture.USAGE_TEXTURE_BINDING;
+
 	private final String label;
 	private final GpuFormat format;
 	private final boolean mipped;
 
 	/** Whether a compute of the pack writes this target as an image, which is a usage bit at creation. */
 	private final boolean storage;
+	private final int usage;
 
 	private GpuTexture texture;
 	private GpuTextureView view;
@@ -76,11 +81,22 @@ final class TargetSurface implements AutoCloseable {
 	 */
 	TargetSurface(String label, GpuFormat format, boolean mipped, boolean storage, int width,
 			int height) {
+		this(label, format, mipped, storage, USAGE, width, height);
+	}
+
+	private TargetSurface(String label, GpuFormat format, boolean mipped, boolean storage,
+			int usage, int width, int height) {
 		this.label = label;
 		this.format = format;
 		this.mipped = mipped;
 		this.storage = storage;
+		this.usage = usage;
 		allocate(width, height);
+	}
+
+	/** Creates a static sampled texture (no render attachment or copy-src flags) for LUTs and noise. */
+	static TargetSurface sampledOnly(String label, GpuFormat format, int width, int height) {
+		return new TargetSurface(label, format, false, false, SAMPLED_ONLY_USAGE, width, height);
 	}
 
 	/**
@@ -197,8 +213,8 @@ final class TargetSurface implements AutoCloseable {
 			// texture anybody creates.
 			TextureUsage.requestStorage(this.storage);
 			try {
-				this.texture = device.createTexture(this.label, USAGE, this.format, width, height, 1,
-						levels);
+				this.texture = device.createTexture(this.label, this.usage, this.format, width,
+						height, 1, levels);
 			} finally {
 				TextureUsage.requestStorage(false);
 			}

@@ -300,6 +300,9 @@ public final class PackChain {
 	 */
 	private final Set<TargetSurface> currentChains = new HashSet<>();
 
+	/** Scratch list for batching multi-target mipmap reductions before a pass. */
+	private final List<TargetSurface> mipBatch = new ArrayList<>(4);
+
 	/** What colortex0 is emptied to, refilled once a frame. One object, because a clear is a frame. */
 	private final Vector4f fogClear = new Vector4f(0.0F, 0.0F, 0.0F, 1.0F);
 
@@ -338,6 +341,8 @@ public final class PackChain {
 
 	private List<PackPass> programs;
 	private PackPass last;
+	private boolean criticalWarmStarted;
+	private volatile boolean released;
 
 	/**
 	 * The computes of a program this place draws no pass for, in frame order, each with the cut of
@@ -796,8 +801,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 
@@ -870,6 +874,26 @@ public final class PackChain {
 		if (total > 0) {
 			words = words.copy()
 					.append(" " + Math.min(chain.warmup.walked(), total) + "/" + total);
+			return words;
+		}
+
+		// During the blocking warmup phase (before the world draws), show progress over
+		// composites + terrain rather than a bare "Compiling shaders..." with no count.
+		List<PackPass> passes = chain.programs;
+		if (passes != null) {
+			Collection<? extends DumpedProgram> terrainPrograms = chain.terrain.programs();
+			int criticalTotal = passes.size() + terrainPrograms.size();
+			if (criticalTotal > 0) {
+				int criticalDone = chain.warmed;
+				for (DumpedProgram program : terrainPrograms) {
+					if (program.compiled()) {
+						criticalDone++;
+					}
+				}
+
+				words = words.copy()
+						.append(" " + Math.min(criticalDone, criticalTotal) + "/" + criticalTotal);
+			}
 		}
 
 		return words;
@@ -972,8 +996,7 @@ public final class PackChain {
 			// back invalid, which is what MoltenVK does with a stage Metal refuses, and nothing between
 			// here and the game loop caught it. The reference stops drawing the pack and draws the
 			// game's own picture on an exception while it builds its pipeline, and so does this.
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1337,8 +1360,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 		}
 	}
 
@@ -1450,19 +1472,19 @@ public final class PackChain {
 
 			PackPass pass = this.programs.get(at);
 
-			boolean emptying = this.targets.hasPendingClears();
 			// Where a pass of this index would be drawn, the seed above included: what a cut can still
 			// hold here is of a family the frame runs after the world, the begins and the prepares
 			// having a cut apiece that runs before it and paints no seed at all.
 			dispatchStandalone(cut, at, Reach.AT_INDEX, encoder, device, ready, depth, distant,
-					emptying);
+					this.targets.hasPendingClears());
 			if (this.compute.hangsOff(pass.program())) {
 				// The frame's clears are paid before the computes and not inside the draw after
 				// them, where the first pass of the frame pays them: a compute storing into a
 				// target still owed its clear would have its stores emptied by the very pass it
 				// hangs off.
-				if (emptying) {
+				if (this.targets.hasPendingClears()) {
 					this.targets.flushPending(encoder);
+					this.currentChains.clear();
 				}
 
 				// The computes hanging off this pass run right before it, on the halves it reads,
@@ -1471,10 +1493,10 @@ public final class PackChain {
 				// the pass reads at a lod is what the chain has to be built from. Outside any
 				// render pass: a dispatch is a command of its own, and the barriers around it are
 				// what let the pass sample what the compute stored.
-				this.compute.dispatchBefore(pass.program(), encoder, device, this.values,
-						this.targets, pass.step(), depth, distant, ready.main().width,
+				int written = this.compute.dispatchBefore(pass.program(), encoder, device,
+						this.values, this.targets, pass.step(), depth, distant, ready.main().width,
 						ready.main().height);
-				this.currentChains.clear();
+				invalidateChains(written, pass.step());
 			}
 
 			// Right before the first program that reads them after a write: a chain is only true
@@ -1483,14 +1505,30 @@ public final class PackChain {
 			// than inside the draw: a transfer cannot be recorded while a pass is. A chain filled
 			// for an earlier reader and written over by nothing since is still true, so it is not
 			// refilled: two readers in a row used to pay two whole chains for one image.
-			for (PackPass.LodRead read : pass.lodReads()) {
-				TargetSurface surface = this.targets.surface(read.target(), read.side());
-				if (surface != null && !this.currentChains.contains(surface)
-						&& MipmapReduction.generate(encoder, surface)) {
-					this.currentChains.add(surface);
+			List<PackPass.LodRead> lodReads = pass.lodReads();
+			if (!lodReads.isEmpty()) {
+				this.mipBatch.clear();
+				for (PackPass.LodRead read : lodReads) {
+					TargetSurface surface = this.targets.surface(read.target(), read.side());
+					if (surface != null && surface.levels() > 1
+							&& !this.currentChains.contains(surface)
+							&& !this.mipBatch.contains(surface)) {
+						this.mipBatch.add(surface);
+					}
+				}
+
+				if (this.mipBatch.size() == 1) {
+					TargetSurface surface = this.mipBatch.get(0);
+					if (MipmapReduction.generate(encoder, surface)) {
+						this.currentChains.add(surface);
+					}
+				} else if (this.mipBatch.size() > 1
+						&& MipmapReduction.generateSurfaces(encoder, this.mipBatch)) {
+					this.currentChains.addAll(this.mipBatch);
 				}
 			}
 
+			boolean drawEmpties = this.targets.hasPendingClears();
 			GpuBufferSlice uniforms = buffer.slice(pass.uniformOffset(), pass.uniformSize());
 			if (pass == this.last) {
 				pass.drawFinal(encoder, ready.mainView(), this.targets, depth, distant, this.quad,
@@ -1500,7 +1538,7 @@ public final class PackChain {
 						ready.main().width, ready.main().height);
 			}
 
-			if (emptying) {
+			if (drawEmpties) {
 				this.currentChains.clear();
 			} else {
 				for (ChainPlan.Attachment attachment : pass.attachments()) {
@@ -1554,23 +1592,34 @@ public final class PackChain {
 	private void dispatchStandalone(Cut cut, int at, Reach reach, CommandEncoder encoder,
 			GpuDevice device, Ready ready, GpuTextureView depth, GpuTextureView distant,
 			boolean emptying) {
-		boolean ran = false;
+		boolean flushed = false;
 		for (Standalone waiting : this.standalone) {
 			if (waiting.cut() != cut || !reach.takes(waiting, at)) {
 				continue;
 			}
 
-			if (emptying && !ran) {
+			if (emptying && !flushed) {
 				this.targets.flushPending(encoder);
+				this.currentChains.clear();
+				flushed = true;
 			}
 
-			ran = true;
-			this.compute.dispatchAlone(waiting.program(), encoder, device, this.values, this.targets,
-					waiting.step(), depth, distant, ready.main().width, ready.main().height);
+			int written = this.compute.dispatchAlone(waiting.program(), encoder, device,
+					this.values, this.targets, waiting.step(), depth, distant, ready.main().width,
+					ready.main().height);
+			invalidateChains(written, waiting.step());
+		}
+	}
+
+	/** Invalidates only the colour target mip chains whose base level a compute actually wrote. */
+	private void invalidateChains(int writtenMask, TargetSchedule.Bound step) {
+		if (writtenMask == 0 || this.currentChains.isEmpty() || step == null) {
+			return;
 		}
 
-		if (ran) {
-			this.currentChains.clear();
+		for (int mask = writtenMask; mask != 0; mask &= mask - 1) {
+			int index = Integer.numberOfTrailingZeros(mask);
+			this.currentChains.remove(this.targets.surface(index, step.read(index)));
 		}
 	}
 
@@ -1625,8 +1674,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1660,8 +1708,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1696,8 +1743,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1765,8 +1811,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1877,8 +1922,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -1932,8 +1976,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -2017,8 +2060,7 @@ public final class PackChain {
 			// this point swallows every later feature draw of the frame.
 			GameRender.endFeatureRedirect();
 			chain.redirected = false;
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -2056,8 +2098,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -2101,7 +2142,7 @@ public final class PackChain {
 	public static void closeFeatures() {
 		// Always put back, whatever else happens below: overrides left standing past this point
 		// would swallow every later feature draw of the frame.
-		GameRender.endFeatureRedirect();
+		boolean touched = GameRender.endFeatureRedirect();
 
 		PackChain chain = active;
 		if (chain == null || !chain.redirected) {
@@ -2113,6 +2154,10 @@ public final class PackChain {
 		// halves of this bracket, the warm up turning on AfterOpaqueFeatures which is the event
 		// openFeatures itself is called from, but the flag makes that a fact rather than a timing.
 		chain.redirected = false;
+
+		if (!touched) {
+			return;
+		}
 
 		GpuDevice device = RenderSystem.tryGetDevice();
 		if (disabled || device == null || chain.features == null) {
@@ -2130,8 +2175,7 @@ public final class PackChain {
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {
-			stop();
-			Vitrail.logger().error("Vitrail stopped drawing this pack after an error", e);
+			stopWithError(e);
 			chain.release();
 		}
 	}
@@ -2741,6 +2785,12 @@ public final class PackChain {
 			return false;
 		}
 
+		if (!this.criticalWarmStarted && AheadCompiler.available(device)) {
+			this.criticalWarmStarted = true;
+			FamilyWarmup.warmCritical(device, this.programs, this.terrain.programs(),
+					() -> this.released || disabled);
+		}
+
 		boolean standing = this.programs.isEmpty() ? warmPresent(device) : warmPasses(device);
 		if (!standing) {
 			return false;
@@ -2767,6 +2817,7 @@ public final class PackChain {
 
 		if (!this.geometryReady) {
 			Vitrail.logger().info("The pack's composites and terrain are compiled, the chain can draw");
+			VulkanPipelineCache.flushAsync();
 		}
 
 		this.geometryReady = true;
@@ -2788,6 +2839,10 @@ public final class PackChain {
 		}
 
 		if (first != this.head) {
+			if (this.head != null) {
+				this.criticalWarmStarted = false;
+			}
+
 			this.head = first;
 			this.warmed = 1;
 			forgetGeometry();
@@ -2945,10 +3000,26 @@ public final class PackChain {
 		}
 
 		stop();
+		PackChoice.error(pass.path() + " did not compile");
 		Vitrail.logger().error("{} did not compile, nothing of this pack will be drawn", pass.path());
 		release();
 
 		return false;
+	}
+
+	private static void stopWithError(RuntimeException cause) {
+		stop();
+		String message = cause.getMessage();
+		String detail = (message == null || message.isBlank())
+				? cause.getClass().getSimpleName()
+				: message.trim();
+		int newline = detail.indexOf('\n');
+		if (newline >= 0) {
+			detail = detail.substring(0, newline).trim();
+		}
+
+		PackChoice.error(detail);
+		Vitrail.logger().error("Vitrail stopped drawing this pack after an error", cause);
 	}
 
 	/**
@@ -3290,11 +3361,16 @@ public final class PackChain {
 	}
 
 	void release() {
+		this.released = true;
 		// The worker's flag first, so a compile still running for this chain stores nothing more
 		// into programs nothing will ever draw again; what it already stored is destroyed with the
 		// walk below, which is safe for objects nothing ever bound. Only families the worker
 		// finished translating are walked, for the reason rotate() gives.
 		this.warmup.release();
+		if (this.programs != null) {
+			this.programs.forEach(PackPass::discardAhead);
+		}
+		this.terrain.programs().forEach(DumpedProgram::discardAhead);
 		int ready = Math.min(this.warmup.familiesReady(), this.families.size());
 		for (int family = 0; family < ready; family++) {
 			this.warmup.familyPrograms(family).forEach(DumpedProgram::discardAhead);

@@ -88,9 +88,9 @@ public final class GlslLexer {
 	}
 
 	public static List<Token> lex(String source) {
-		List<Token> tokens = new ArrayList<>();
-		int index = 0;
 		int length = source.length();
+		List<Token> tokens = new ArrayList<>(Math.max(16, length / 4));
+		int index = 0;
 
 		while (index < length) {
 			char c = source.charAt(index);
@@ -179,49 +179,51 @@ public final class GlslLexer {
 	}
 
 	public static String join(List<Token> tokens) {
-		StringBuilder text = new StringBuilder();
-		for (Token token : tokens) {
-			text.append(token.text());
+		int total = 0;
+		for (int i = 0; i < tokens.size(); i++) {
+			total += tokens.get(i).text().length();
+		}
+
+		StringBuilder text = new StringBuilder(total);
+		for (int i = 0; i < tokens.size(); i++) {
+			text.append(tokens.get(i).text());
 		}
 
 		return text.toString();
 	}
 
 	/**
-	 * Tags each token with the directive it belongs to. A block comment carrying a line break does
-	 * not end a directive, which falls out of the comment being one token with no newline of its
-	 * own.
+	 * Tags each token with the directive it belongs to in place. A block comment carrying a line
+	 * break does not end a directive, which falls out of the comment being one token with no
+	 * newline of its own.
 	 */
 	private static List<Token> markDirectives(List<Token> tokens) {
-		List<Token> marked = new ArrayList<>(tokens.size());
 		boolean lineStart = true;
+		int size = tokens.size();
 		int index = 0;
 
-		while (index < tokens.size()) {
+		while (index < size) {
 			Token token = tokens.get(index);
 
 			if (token.kind() == Kind.NEWLINE) {
-				marked.add(token);
 				lineStart = true;
 				index++;
 				continue;
 			}
 
 			if (token.trivia()) {
-				marked.add(token);
 				index++;
 				continue;
 			}
 
 			if (!lineStart || !token.operator("#")) {
-				marked.add(token);
 				lineStart = false;
 				index++;
 				continue;
 			}
 
 			int end = index;
-			while (end < tokens.size() && tokens.get(end).kind() != Kind.NEWLINE) {
+			while (end < size && tokens.get(end).kind() != Kind.NEWLINE) {
 				end++;
 			}
 
@@ -236,17 +238,17 @@ public final class GlslLexer {
 				break;
 			}
 
-			marked.add(new Token(Kind.HASH, token.text(), name));
+			tokens.set(index, new Token(Kind.HASH, token.text(), name));
 			for (int scan = index + 1; scan < end; scan++) {
 				Token inside = tokens.get(scan);
-				marked.add(new Token(inside.kind(), inside.text(), name));
+				tokens.set(scan, new Token(inside.kind(), inside.text(), name));
 			}
 
 			index = end;
 			lineStart = false;
 		}
 
-		return marked;
+		return tokens;
 	}
 
 	private static int numberEnd(String source, int start) {

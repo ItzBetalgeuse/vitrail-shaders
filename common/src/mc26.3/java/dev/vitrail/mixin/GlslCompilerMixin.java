@@ -11,7 +11,6 @@ import com.mojang.renderpearl.frontend.shaders.GlslCompiler;
 import com.mojang.renderpearl.frontend.shaders.SPIRVModule;
 import dev.vitrail.cache.ModuleCache;
 import dev.vitrail.glsl.LoadClock;
-import dev.vitrail.render.PackNames;
 import dev.vitrail.render.RawLocals;
 import dev.vitrail.render.SamplerReach;
 import dev.vitrail.render.ShaderDebugInfo;
@@ -91,7 +90,7 @@ public abstract class GlslCompilerMixin {
 	/**
 	 * Between shaderc and the module, on the copy the game made of the compiler's output: every
 	 * variable the pack can read before writing gets the zero it reads under Iris, and the names
-	 * MoltenVK chokes on go. {@link RawLocals} and {@link PackNames} carry the switches and the why.
+	 * MoltenVK chokes on go. {@link RawLocals} and {@code PackNames} carry the switches and the why.
 	 * Each pass frees the buffer it replaces, so one buffer reaches the module, which frees it.
 	 */
 	@WrapOperation(method = "compileToSpv", require = 1,
@@ -100,11 +99,9 @@ public abstract class GlslCompilerMixin {
 	private SPIRVModule vitrail$zeroLocals(ByteBuffer spirv, ShaderType type,
 			Operation<SPIRVModule> original, @Local(argsOnly = true, ordinal = 0) String name) {
 		String filename = debugName(name);
-		ByteBuffer patched = PackNames.patch(filename, RawLocals.patch(filename, spirv));
+		ByteBuffer patched = RawLocals.patchAll(filename, spirv);
 		SPIRVModule module = original.call(patched, type);
-		// Read off the words the module was just made of, which it now owns and frees at its
-		// close, and before anything has asked for its reflection.
-		SamplerReach.narrow(filename, patched, module);
+		SamplerReach.narrow(filename, module);
 
 		return module;
 	}
@@ -131,7 +128,7 @@ public abstract class GlslCompilerMixin {
 			ByteBuffer served = ModuleCache.lookup(key);
 			if (served != null) {
 				SPIRVModule module = new SPIRVModule(served, type);
-				SamplerReach.narrow(filename, served, module);
+				SamplerReach.narrow(filename, module);
 
 				return module;
 			}

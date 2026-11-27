@@ -54,25 +54,34 @@ public final class OptionRewriter {
 	 * @param scale a percentage on each axis, a hundred meaning the declaration is untouched
 	 */
 	public static String apply(String line, Map<String, OptionValue> chosen, int scale) {
-		Matcher define = DEFINE.matcher(line);
-		if (define.matches()) {
-			OptionValue value = chosen.get(define.group(3));
-			if (value == null) {
-				return line;
+		char first = firstNonWhitespace(line);
+		if (first == '#' || first == '/') {
+			Matcher define = DEFINE.matcher(line);
+			if (define.matches()) {
+				OptionValue value = chosen.get(define.group(3));
+				if (value == null) {
+					return line;
+				}
+
+				String indent = define.group(1);
+				String name = define.group(3);
+				Matcher list = VALUE_LIST_COMMENT.matcher(define.group(4));
+				String tail = list.find() ? " " + list.group(1) : "";
+
+				if (!value.isBoolean()) {
+					return indent + "#define " + name + " " + value.text() + tail;
+				}
+
+				// Turning a switch off comments the line out rather than defining it to false: the
+				// pack tests it with #ifdef, which any definition at all would satisfy.
+				return indent + (value.asBoolean() ? "#define " : "//#define ") + name + tail;
 			}
 
-			String indent = define.group(1);
-			String name = define.group(3);
-			Matcher list = VALUE_LIST_COMMENT.matcher(define.group(4));
-			String tail = list.find() ? " " + list.group(1) : "";
+			return line;
+		}
 
-			if (!value.isBoolean()) {
-				return indent + "#define " + name + " " + value.text() + tail;
-			}
-
-			// Turning a switch off comments the line out rather than defining it to false: the
-			// pack tests it with #ifdef, which any definition at all would satisfy.
-			return indent + (value.asBoolean() ? "#define " : "//#define ") + name + tail;
+		if (first != 'c') {
+			return line;
 		}
 
 		Matcher constant = CONSTANT.matcher(line);
@@ -149,5 +158,17 @@ public final class OptionRewriter {
 		}
 
 		return Integer.toString(Math.max(1, Math.round(declared * scale / 100.0F)));
+	}
+
+	private static char firstNonWhitespace(String line) {
+		int length = line.length();
+		for (int i = 0; i < length; i++) {
+			char c = line.charAt(i);
+			if (!Character.isWhitespace(c)) {
+				return c;
+			}
+		}
+
+		return 0;
 	}
 }

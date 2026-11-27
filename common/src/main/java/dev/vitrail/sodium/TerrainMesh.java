@@ -151,17 +151,17 @@ public final class TerrainMesh implements ChunkVertexType {
 	/** The ones of {@link Extra} that list names, in the order they are laid out. */
 	private final List<Extra> extras;
 
-	/**
-	 * Where each element of {@link Extra} starts, counted from the end of Sodium's own bytes, and
-	 * {@link #ABSENT} for one this pack does not carry. Indexed by ordinal, which is how the layout
-	 * and the encoder read the same table rather than each counting for itself.
-	 */
-	private final int[] offsets;
+	/** Byte offset from the end of Sodium's own bytes for each extra element, or {@link #ABSENT}. */
+	private final int blockIdOffset;
+	private final int midTexCoordOffset;
+	private final int midBlockOffset;
+	private final int tangentFrameOffset;
+	private final int tintAndAoOffset;
 
 	private final VertexFormat format;
 	private final int stride;
 
-	/** What {@link #offsets} holds for an element the pack was not asked to carry. */
+	/** Sentinel for an element the pack was not asked to carry. */
 	private static final int ABSENT = -1;
 
 	private TerrainMesh(List<String> carried) {
@@ -186,11 +186,17 @@ public final class TerrainMesh implements ChunkVertexType {
 		this.extras = Arrays.stream(Extra.values())
 				.filter(extra -> this.carried.contains(extra.attribute()))
 				.toList();
-		this.offsets = new int[Extra.values().length];
-		Arrays.fill(this.offsets, ABSENT);
+		int[] offsets = new int[Extra.values().length];
+		Arrays.fill(offsets, ABSENT);
 		for (int at = 0; at < this.extras.size(); at++) {
-			this.offsets[this.extras.get(at).ordinal()] = at * Integer.BYTES;
+			offsets[this.extras.get(at).ordinal()] = at * Integer.BYTES;
 		}
+
+		this.blockIdOffset = offsets[Extra.BLOCK_ID.ordinal()];
+		this.midTexCoordOffset = offsets[Extra.MID_TEX_COORD.ordinal()];
+		this.midBlockOffset = offsets[Extra.MID_BLOCK.ordinal()];
+		this.tangentFrameOffset = offsets[Extra.TANGENT_FRAME.ordinal()];
+		this.tintAndAoOffset = offsets[Extra.TINT_AND_AO.ordinal()];
 
 		this.format = extend(this.inner.getVertexFormat(), this.extras);
 		this.stride = this.format.getVertexSize();
@@ -403,14 +409,6 @@ public final class TerrainMesh implements ChunkVertexType {
 	}
 
 	/**
-	 * Where one of our elements starts, counted from the end of Sodium's own bytes, or
-	 * {@link #ABSENT} for one this pack does not carry.
-	 */
-	private int offset(Extra extra) {
-		return this.offsets[extra.ordinal()];
-	}
-
-	/**
 	 * The elements this engine adds after Sodium's own, in the order they are laid out.
 	 * <p>
 	 * Each is four bytes and each is named by {@link SodiumVertex}, which is the side that decodes
@@ -505,6 +503,12 @@ public final class TerrainMesh implements ChunkVertexType {
 			int sectionIndex) {
 		this.innerEncoder.write(pointer, materialBits, vertices, sectionIndex);
 
+		int blockIdOffset = this.blockIdOffset;
+		int midTexCoordOffset = this.midTexCoordOffset;
+		int midBlockOffset = this.midBlockOffset;
+		int tangentFrameOffset = this.tangentFrameOffset;
+		int tintAndAoOffset = this.tintAndAoOffset;
+
 		// One value for the whole quad, taken before anything moves: it is the middle of the sprite
 		// and not a property of a corner, so the four vertices carry the same number. Iris does the
 		// same and packs it the same way, which is what lets a pack divide it by the number it
@@ -513,17 +517,13 @@ public final class TerrainMesh implements ChunkVertexType {
 		// Guarded like the frame below it, and for a plainer reason than the frame's: an element the
 		// mesh does not carry has nowhere to be written, so working it out would be arithmetic on
 		// every quad of the world for a word that is then thrown away.
-		int middle = offset(Extra.MID_TEX_COORD) == ABSENT ? 0 : midTexCoord(vertices);
+		int middle = midTexCoordOffset == ABSENT ? 0 : midTexCoord(vertices);
 
 		// A property of the QUAD and not of a corner, like the middle above: the four vertices carry
 		// the same word, and a pack that reads a normal per vertex on chunk geometry is reading what
 		// the face is, not what the corner is. The normal and the tangent share it, so a pack reading
 		// one of the two pays for both and a pack reading neither pays for neither.
-		int frame = offset(Extra.TANGENT_FRAME) == ABSENT ? 0 : TangentFrame.pack(frame(vertices));
-
-		// One of the two that are a property of the CORNER, so it is asked for inside the loop and
-		// only the question is hoisted out of it.
-		boolean blockMiddle = offset(Extra.MID_BLOCK) != ABSENT;
+		int frame = tangentFrameOffset == ABSENT ? 0 : TangentFrame.pack(frame(vertices));
 
 		// Backwards over the vertices, because a vertex moves up by the difference of the two strides
 		// times its own index, and one that has not been moved yet is the source of the move before
@@ -542,31 +542,29 @@ public final class TerrainMesh implements ChunkVertexType {
 			}
 
 			long extra = to + this.innerStride;
-			write(extra, Extra.BLOCK_ID,
-					((TerrainVertex) vertices[at]).vitrailBlockId() & BlockStateIds.PACKED_MASK);
-			write(extra, Extra.MID_TEX_COORD, middle);
-			write(extra, Extra.MID_BLOCK, blockMiddle ? midBlock(vertices[at]) : 0);
-			write(extra, Extra.TANGENT_FRAME, frame);
+			if (blockIdOffset != ABSENT) {
+				MemoryUtil.memPutInt(extra + blockIdOffset,
+						((TerrainVertex) vertices[at]).vitrailBlockId() & BlockStateIds.PACKED_MASK);
+			}
+			if (midTexCoordOffset != ABSENT) {
+				MemoryUtil.memPutInt(extra + midTexCoordOffset, middle);
+			}
+			if (midBlockOffset != ABSENT) {
+				MemoryUtil.memPutInt(extra + midBlockOffset, midBlock(vertices[at]));
+			}
+			if (tangentFrameOffset != ABSENT) {
+				MemoryUtil.memPutInt(extra + tangentFrameOffset, frame);
+			}
 			// The two fields the encoder was handed, kept apart instead of multiplied together, out
 			// of Sodium's own published helper. Sodium's word beside it keeps the product, so this
 			// one is read by a pack that asked for it and by nothing else.
-			write(extra, Extra.TINT_AND_AO, ColorABGR.withAlpha(vertices[at].color, vertices[at].ao));
+			if (tintAndAoOffset != ABSENT) {
+				MemoryUtil.memPutInt(extra + tintAndAoOffset,
+						ColorABGR.withAlpha(vertices[at].color, vertices[at].ao));
+			}
 		}
 
 		return pointer + (long) vertices.length * this.stride;
-	}
-
-	/**
-	 * One of our words onto one vertex, or nothing at all where this pack does not carry it.
-	 * <p>
-	 * The one place the encoder asks whether an element is there, so that the writes above read as
-	 * the five they are and the question is answered once for each.
-	 */
-	private void write(long extra, Extra element, int value) {
-		int at = offset(element);
-		if (at != ABSENT) {
-			MemoryUtil.memPutInt(extra + at, value);
-		}
 	}
 
 	/**
@@ -606,13 +604,16 @@ public final class TerrainMesh implements ChunkVertexType {
 
 		// Newell: every edge of the loop contributes, so a quad whose four corners are not in one
 		// plane still answers the plane they are closest to instead of the plane of its first three.
-		for (int at = 0; at < vertices.length; at++) {
-			ChunkVertexEncoder.Vertex current = vertices[at];
-			ChunkVertexEncoder.Vertex next = vertices[(at + 1) % vertices.length];
-			frame[0] += (current.y - next.y) * (current.z + next.z);
-			frame[1] += (current.z - next.z) * (current.x + next.x);
-			frame[2] += (current.x - next.x) * (current.y + next.y);
-		}
+		ChunkVertexEncoder.Vertex v0 = vertices[0];
+		ChunkVertexEncoder.Vertex v1 = vertices[1];
+		ChunkVertexEncoder.Vertex v2 = vertices[2];
+		ChunkVertexEncoder.Vertex v3 = vertices[3];
+		frame[0] = (v0.y - v1.y) * (v0.z + v1.z) + (v1.y - v2.y) * (v1.z + v2.z)
+				+ (v2.y - v3.y) * (v2.z + v3.z) + (v3.y - v0.y) * (v3.z + v0.z);
+		frame[1] = (v0.z - v1.z) * (v0.x + v1.x) + (v1.z - v2.z) * (v1.x + v2.x)
+				+ (v2.z - v3.z) * (v2.x + v3.x) + (v3.z - v0.z) * (v3.x + v0.x);
+		frame[2] = (v0.x - v1.x) * (v0.y + v1.y) + (v1.x - v2.x) * (v1.y + v2.y)
+				+ (v2.x - v3.x) * (v2.y + v3.y) + (v3.x - v0.x) * (v3.y + v0.y);
 
 		normalise(frame, 0);
 

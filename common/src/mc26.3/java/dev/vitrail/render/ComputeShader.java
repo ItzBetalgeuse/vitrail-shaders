@@ -49,13 +49,11 @@ public final class ComputeShader {
 	}
 
 	/**
-	 * Builds one compute unit into a device module, with the zeroes the game's compiler road gets
-	 * and clocked as module work. A compute unit is not kept on disk on this game: {@link ModuleCache}
-	 * keeps what goes through the game's compiler, and a compute does not, a pack shipping a
-	 * handful.
+	 * Builds one compute unit into a device module, serving from {@link ModuleCache} on a hit and
+	 * running {@link RawLocals} + {@link PackNames} on a miss before storing the patched SPIR-V.
 	 *
 	 * @param source  the unit's text as shaderc is to read it
-	 * @param stage   the stage token a store would key this road under
+	 * @param stage   the stage token {@link ModuleCache} keys this compute unit under
 	 * @param compile shaderc for this road, answering null where it refused the unit
 	 * @return the module, or null where shaderc refused the unit
 	 * @throws Exception whatever the reflection or the module creation threw
@@ -65,16 +63,25 @@ public final class ComputeShader {
 		long began = System.nanoTime();
 		RawLocals.begin();
 		try {
-			ByteBuffer spirv = compile.apply(source);
+			String key = ModuleCache.keyOf(source, stage, "");
+			ByteBuffer served = ModuleCache.lookup(key);
+			if (served != null) {
+				try (SPIRVModule module = new SPIRVModule(served, ShaderType.VERTEX)) {
+					return compile(vulkan, module);
+				}
+			}
+
 			ModuleCache.building(label);
+			ByteBuffer spirv = compile.apply(source);
 			if (spirv == null) {
 				return null;
 			}
 
-			// The same zeroes the game's compiler road gets in GlslCompilerMixin, and before the
-			// reflection, which has to read the module the driver will read.
-			try (SPIRVModule module = new SPIRVModule(RawLocals.patch(label, spirv),
-					ShaderType.VERTEX)) {
+			// The same zeroing and debug-name stripping the graphics compiler road applies, stored
+			// before reflection rewrites binding numbers in place.
+			ByteBuffer patched = RawLocals.patchAll(label, spirv);
+			ModuleCache.store(key, patched);
+			try (SPIRVModule module = new SPIRVModule(patched, ShaderType.VERTEX)) {
 				return compile(vulkan, module);
 			}
 		} finally {

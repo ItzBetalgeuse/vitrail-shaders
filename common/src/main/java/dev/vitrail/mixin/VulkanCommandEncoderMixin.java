@@ -1,5 +1,6 @@
 package dev.vitrail.mixin;
 
+import dev.vitrail.mixin.access.VulkanRenderPassAccessor;
 import dev.vitrail.render.MipmapCommands;
 import dev.vitrail.render.timing.PassBarrier;
 import dev.vitrail.Vitrail;
@@ -9,13 +10,16 @@ import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanConst;
 import com.mojang.blaze3d.vulkan.VulkanGpuTexture;
 import com.mojang.blaze3d.vulkan.VulkanRenderPass;
+import org.joml.Vector4fc;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkImageBlit;
+import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -29,6 +33,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -60,11 +65,16 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 	@Unique
 	private Supplier<String> vitrail$closingLabel;
 
+	@Unique
+	private boolean vitrail$closingHasDepth;
+
 	@Inject(method = "submitRenderPass", at = @At("HEAD"), require = 1)
 	private void vitrail$rememberLabel(CallbackInfo ci) {
 		this.vitrail$closingLabel = this.currentRenderPass == null
 				? null
 				: this.currentRenderPass.getLabel();
+		this.vitrail$closingHasDepth = this.currentRenderPass != null
+				&& ((VulkanRenderPassAccessor) (Object) this.currentRenderPass).vitrail$hasDepth();
 	}
 
 	/**
@@ -96,13 +106,15 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 			require = 1)
 	private void vitrail$afterPass(VulkanCommandEncoder self, MemoryStack stack) {
 		Supplier<String> label = this.vitrail$closingLabel;
+		boolean hasDepth = this.vitrail$closingHasDepth;
 		this.vitrail$closingLabel = null;
+		this.vitrail$closingHasDepth = false;
 		VkCommandBuffer commands = vitrail$commandBuffer();
 		// The wide wait first, so that arming it takes every pass back to what the game does and
 		// leaves nothing of the narrow one standing. {@link PassBarrier} carries why that switch
 		// exists at all.
 		if (label != null && !PassBarrier.full() && vitrail$ours(label)) {
-			vitrail$framebufferBarrier(commands, stack);
+			vitrail$framebufferBarrier(commands, stack, hasDepth);
 		} else {
 			VulkanCommandEncoder.memoryBarrier(commands, stack);
 		}
@@ -115,28 +127,44 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 	}
 
 	@Unique
-	private static void vitrail$framebufferBarrier(VkCommandBuffer commands, MemoryStack stack) {
+	private static void vitrail$framebufferBarrier(VkCommandBuffer commands, MemoryStack stack,
+			boolean hasDepth) {
+		long srcStages = KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+		long srcAccess = KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR;
+		long dstStages = KHRSynchronization2.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR;
+		long dstAccess = KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+				| KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+		if (hasDepth) {
+			srcStages |= KHRSynchronization2.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR;
+			srcAccess |= KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+			dstStages |= KHRSynchronization2.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR;
+			dstAccess |= KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR
+					| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+		}
+
 		VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack)
 				.sType$Default()
 				// The shader stages are here for the image stores of a pack's own geometry, which
 				// land in the volumes its compute reads and its gbuffers sample.
-				.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
-				.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR)
+				.srcStageMask(srcStages)
+				.srcAccessMask(srcAccess)
 				// The vertex stage samples too, and leaving it out is not theoretical: a sampler
 				// declared in a pack's vertex unit is kept and bound like any other
 				// (ProgramTranslator collects the samplers of every stage), so a program whose
 				// vertex shader reads a target the pass before it wrote would race the write.
-				.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-						| KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
+				.dstStageMask(dstStages)
 				// The writes sit here beside the reads, and each of the three is reached every frame:
 				// a colour target the next pass writes, or that the emptying writes through its
 				// load-op; the depth image the next geometry pass tests and writes, and that the
@@ -144,15 +172,7 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 				// whose base the pass that just closed wrote. Named as reads alone, all three were
 				// write-after-write with nothing between them, which a driver is free to run in
 				// either order.
-				.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_READ_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
-						| KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+				.dstAccessMask(dstAccess);
 		VkDependencyInfo info = VkDependencyInfo.calloc(stack)
 				.sType$Default()
 				.pMemoryBarriers(barrier);
@@ -186,26 +206,46 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkCommandBuffer commands = vitrail$commandBuffer();
+			VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
+			region.srcSubresource().aspectMask(aspect).baseArrayLayer(0).layerCount(1);
+			region.dstSubresource().aspectMask(aspect).baseArrayLayer(0).layerCount(1);
+			region.srcOffsets(0).set(0, 0, 0);
+			region.dstOffsets(0).set(0, 0, 0);
+
+			VkImageMemoryBarrier2.Buffer barrier = wide ? null
+					: VkImageMemoryBarrier2.calloc(1, stack)
+							.sType$Default()
+							.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
+							.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+							.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
+							.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
+							.oldLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+							.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+							.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+							.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+							.image(vkImage);
+			if (barrier != null) {
+				barrier.subresourceRange()
+						.aspectMask(aspect)
+						.levelCount(1)
+						.baseArrayLayer(0)
+						.layerCount(1);
+			}
+
+			VkDependencyInfo depInfo = wide ? null
+					: VkDependencyInfo.calloc(stack)
+							.sType$Default()
+							.pImageMemoryBarriers(barrier);
+
 			for (int level = 1; level < levels; level++) {
 				int srcWidth = Math.max(1, texture.getWidth(level - 1));
 				int srcHeight = Math.max(1, texture.getHeight(level - 1));
 				int dstWidth = Math.max(1, texture.getWidth(level));
 				int dstHeight = Math.max(1, texture.getHeight(level));
 
-				VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
-				region.srcSubresource()
-						.aspectMask(aspect)
-						.mipLevel(level - 1)
-						.baseArrayLayer(0)
-						.layerCount(1);
-				region.dstSubresource()
-						.aspectMask(aspect)
-						.mipLevel(level)
-						.baseArrayLayer(0)
-						.layerCount(1);
-				region.srcOffsets(0).set(0, 0, 0);
+				region.srcSubresource().mipLevel(level - 1);
+				region.dstSubresource().mipLevel(level);
 				region.srcOffsets(1).set(srcWidth, srcHeight, 1);
-				region.dstOffsets(0).set(0, 0, 0);
 				region.dstOffsets(1).set(dstWidth, dstHeight, 1);
 
 				VK12.vkCmdBlitImage(commands, vkImage, VK10.VK_IMAGE_LAYOUT_GENERAL, vkImage,
@@ -214,7 +254,124 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 				if (wide) {
 					VulkanCommandEncoder.memoryBarrier(commands, stack);
 				} else if (level + 1 < levels) {
-					vitrail$transferBarrier(commands, stack, vkImage, aspect, level);
+					barrier.subresourceRange().baseMipLevel(level);
+					KHRSynchronization2.vkCmdPipelineBarrier2KHR(commands, depInfo);
+				}
+			}
+
+			if (!wide) {
+				vitrail$chainTailBarrier(commands, stack);
+			}
+		}
+
+		return true;
+	}
+
+	@Override
+	public boolean vitrail$generateMipmaps(List<GpuTexture> textures) {
+		int count = textures.size();
+		if (count == 0 || this.currentRenderPass != null) {
+			return false;
+		}
+
+		if (count == 1) {
+			return vitrail$generateMipmaps(textures.get(0));
+		}
+
+		long[] vkImages = new long[count];
+		int[] aspects = new int[count];
+		int[] filters = new int[count];
+		int[] levelCounts = new int[count];
+		int maxLevels = 0;
+
+		for (int i = 0; i < count; i++) {
+			GpuTexture texture = textures.get(i);
+			if (!(texture instanceof VulkanGpuTexture image) || texture.isClosed()) {
+				return false;
+			}
+
+			int levels = texture.getMipLevels();
+			if (levels <= 1) {
+				return false;
+			}
+
+			int aspect = VulkanConst.formatAspectMask(texture.getFormat());
+			boolean colour = (aspect & VK10.VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+			vkImages[i] = image.vkImage();
+			aspects[i] = aspect;
+			filters[i] = colour && !integer(texture)
+					? VK10.VK_FILTER_LINEAR : VK10.VK_FILTER_NEAREST;
+			levelCounts[i] = levels;
+			if (levels > maxLevels) {
+				maxLevels = levels;
+			}
+		}
+
+		boolean wide = PassBarrier.full();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkCommandBuffer commands = vitrail$commandBuffer();
+			VkImageBlit.Buffer region = VkImageBlit.calloc(1, stack);
+			region.srcSubresource().baseArrayLayer(0).layerCount(1);
+			region.dstSubresource().baseArrayLayer(0).layerCount(1);
+			region.srcOffsets(0).set(0, 0, 0);
+			region.dstOffsets(0).set(0, 0, 0);
+
+			VkImageMemoryBarrier2.Buffer barriers = wide ? null
+					: VkImageMemoryBarrier2.calloc(count, stack);
+			if (barriers != null) {
+				for (int i = 0; i < count; i++) {
+					VkImageMemoryBarrier2 b = barriers.get(i);
+					b.sType$Default()
+							.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
+							.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+							.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
+							.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
+							.oldLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+							.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+							.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+							.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED);
+					b.subresourceRange().levelCount(1).baseArrayLayer(0).layerCount(1);
+				}
+			}
+
+			VkDependencyInfo depInfo = wide ? null
+					: VkDependencyInfo.calloc(stack).sType$Default();
+
+			for (int level = 1; level < maxLevels; level++) {
+				int nextBarriers = 0;
+				for (int i = 0; i < count; i++) {
+					if (level >= levelCounts[i]) {
+						continue;
+					}
+
+					GpuTexture texture = textures.get(i);
+					int srcWidth = Math.max(1, texture.getWidth(level - 1));
+					int srcHeight = Math.max(1, texture.getHeight(level - 1));
+					int dstWidth = Math.max(1, texture.getWidth(level));
+					int dstHeight = Math.max(1, texture.getHeight(level));
+
+					region.srcSubresource().aspectMask(aspects[i]).mipLevel(level - 1);
+					region.dstSubresource().aspectMask(aspects[i]).mipLevel(level);
+					region.srcOffsets(1).set(srcWidth, srcHeight, 1);
+					region.dstOffsets(1).set(dstWidth, dstHeight, 1);
+
+					VK12.vkCmdBlitImage(commands, vkImages[i], VK10.VK_IMAGE_LAYOUT_GENERAL,
+							vkImages[i], VK10.VK_IMAGE_LAYOUT_GENERAL, region, filters[i]);
+
+					if (!wide && level + 1 < levelCounts[i]) {
+						VkImageMemoryBarrier2 b = barriers.get(nextBarriers++);
+						b.image(vkImages[i]);
+						b.subresourceRange().aspectMask(aspects[i]).baseMipLevel(level);
+					}
+				}
+
+				if (wide) {
+					VulkanCommandEncoder.memoryBarrier(commands, stack);
+				} else if (nextBarriers > 0) {
+					barriers.limit(nextBarriers);
+					depInfo.pImageMemoryBarriers(barriers);
+					KHRSynchronization2.vkCmdPipelineBarrier2KHR(commands, depInfo);
+					barriers.limit(count);
 				}
 			}
 
@@ -252,35 +409,102 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 	}
 
 	/**
-	 * The level just written becomes the source of the next blit. A full memory barrier would also
-	 * do, and would split the work the way a render pass does; this stays in transfer so the whole
-	 * chain can stay one blit encoder on Metal.
+	 * Records independent full-extent level-nought image copies back-to-back and closes the batch
+	 * with a single transfer tail barrier, avoiding one full {@code ALL_COMMANDS} stall per copy.
 	 */
-	@Unique
-	private static void vitrail$transferBarrier(VkCommandBuffer commands, MemoryStack stack,
-			long image, int aspect, int mip) {
-		VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
-				.aspectMask(aspect)
-				.baseMipLevel(mip)
-				.levelCount(1)
-				.baseArrayLayer(0)
-				.layerCount(1);
-		VkImageMemoryBarrier2.Buffer barrier = VkImageMemoryBarrier2.calloc(1, stack)
-				.sType$Default()
-				.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
-				.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-				.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)
-				.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
-				.oldLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-				.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
-				.image(image)
-				.subresourceRange(range);
-		VkDependencyInfo info = VkDependencyInfo.calloc(stack)
-				.sType$Default()
-				.pImageMemoryBarriers(barrier);
-		KHRSynchronization2.vkCmdPipelineBarrier2KHR(commands, info);
+	@Override
+	public boolean vitrail$copyTextures(List<GpuTexture> sources, List<GpuTexture> destinations) {
+		if (this.currentRenderPass != null || PassBarrier.full()
+				|| sources.size() != destinations.size() || sources.isEmpty()) {
+			return false;
+		}
+
+		int count = sources.size();
+		for (int i = 0; i < count; i++) {
+			GpuTexture source = sources.get(i);
+			GpuTexture destination = destinations.get(i);
+			if (!(source instanceof VulkanGpuTexture) || !(destination instanceof VulkanGpuTexture)
+					|| source.isClosed() || destination.isClosed()) {
+				return false;
+			}
+		}
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkCommandBuffer commands = vitrail$commandBuffer();
+			VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+			for (int i = 0; i < count; i++) {
+				VulkanGpuTexture source = (VulkanGpuTexture) sources.get(i);
+				VulkanGpuTexture destination = (VulkanGpuTexture) destinations.get(i);
+				int aspect = VulkanConst.formatAspectMask(source.getFormat());
+				region.srcSubresource()
+						.aspectMask(aspect)
+						.mipLevel(0)
+						.baseArrayLayer(0)
+						.layerCount(1);
+				region.srcOffset().set(0, 0, 0);
+				region.dstSubresource()
+						.aspectMask(aspect)
+						.mipLevel(0)
+						.baseArrayLayer(0)
+						.layerCount(1);
+				region.dstOffset().set(0, 0, 0);
+				region.extent().set(destination.getWidth(0), destination.getHeight(0), 1);
+				VK12.vkCmdCopyImage(commands, source.vkImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
+						destination.vkImage(), VK10.VK_IMAGE_LAYOUT_GENERAL, region);
+			}
+
+			vitrail$chainTailBarrier(commands, stack);
+		}
+
+		return true;
+	}
+
+	/**
+	 * Records independent colour clears across all mip levels back-to-back and closes the batch
+	 * with a single transfer tail barrier. Integer formats fall back to the game's encoder.
+	 */
+	@Override
+	public boolean vitrail$clearColorTextures(List<GpuTexture> textures, List<Vector4fc> colours) {
+		if (this.currentRenderPass != null || PassBarrier.full()
+				|| textures.size() != colours.size() || textures.isEmpty()) {
+			return false;
+		}
+
+		int count = textures.size();
+		for (int i = 0; i < count; i++) {
+			GpuTexture texture = textures.get(i);
+			if (!(texture instanceof VulkanGpuTexture) || texture.isClosed()
+					|| integer(texture)
+					|| (VulkanConst.formatAspectMask(texture.getFormat())
+							& VK10.VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+				return false;
+			}
+		}
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkCommandBuffer commands = vitrail$commandBuffer();
+			VkClearColorValue value = VkClearColorValue.calloc(stack);
+			VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
+					.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+					.baseMipLevel(0)
+					.baseArrayLayer(0)
+					.layerCount(1);
+			for (int i = 0; i < count; i++) {
+				VulkanGpuTexture texture = (VulkanGpuTexture) textures.get(i);
+				Vector4fc colour = colours.get(i);
+				value.float32(0, colour.x())
+						.float32(1, colour.y())
+						.float32(2, colour.z())
+						.float32(3, colour.w());
+				range.levelCount(texture.getMipLevels());
+				VK12.vkCmdClearColorImage(commands, texture.vkImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
+						value, range);
+			}
+
+			vitrail$chainTailBarrier(commands, stack);
+		}
+
+		return true;
 	}
 
 	/**

@@ -21,10 +21,19 @@ import org.joml.Matrix4fc;
  */
 final class Std140Sink implements UniformSink {
 
-	private final Std140Builder builder;
+	private Std140Builder builder;
+
+	Std140Sink() {
+	}
 
 	Std140Sink(Std140Builder builder) {
 		this.builder = builder;
+	}
+
+	Std140Sink reset(Std140Builder builder) {
+		this.builder = builder;
+
+		return this;
 	}
 
 	@Override

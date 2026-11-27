@@ -113,6 +113,11 @@ public enum PbrMap {
 				ARGB.blue(this.missing) / 255.0F, ARGB.alpha(this.missing) / 255.0F);
 	}
 
+	/** What a sprite the pack ships no map for reads, packed in ARGB for {@code NativeImage}. */
+	int missingArgb() {
+		return this.missing;
+	}
+
 	/**
 	 * Whether a sampler may blend two neighbouring texels of this map, which decides how it is read
 	 * rather than how it is built.

@@ -409,7 +409,7 @@ public final class ShadowGeometry {
 				// The entity's own tick, which extract takes too and 26.3's culling box is built at.
 				float partial = delta.getGameTimeDeltaPartialTick(!ticks.isEntityFrozen(entity));
 				if (visible(minecraft, entities, entity, frustum, at, partial)) {
-					STATE.entityRenderStates.add(extract(entities, delta, ticks, entity));
+					STATE.entityRenderStates.add(extract(entities, entity, partial));
 				}
 			}
 		} else if (casters.player()) {
@@ -458,16 +458,15 @@ public final class ShadowGeometry {
 	 * carries no old position guard, so that branch is written out there rather than sent here: a
 	 * split that exists in the reference is not a tidiness to remove.
 	 */
-	private static EntityRenderState extract(EntityRenderDispatcher entities, DeltaTracker delta,
-			TickRateManager ticks, Entity entity) {
+	private static EntityRenderState extract(EntityRenderDispatcher entities, Entity entity,
+			float partial) {
 		if (entity.tickCount == 0) {
 			entity.xOld = entity.getX();
 			entity.yOld = entity.getY();
 			entity.zOld = entity.getZ();
 		}
 
-		return entities.extractEntity(entity,
-				delta.getGameTimeDeltaPartialTick(!ticks.isEntityFrozen(entity)));
+		return entities.extractEntity(entity, partial);
 	}
 
 	/**

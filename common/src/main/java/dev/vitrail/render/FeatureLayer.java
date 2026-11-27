@@ -218,9 +218,6 @@ final class FeatureLayer {
 	 * into. Must run outside any render pass.
 	 */
 	GpuTextureView open(GpuDevice device, int width, int height) {
-		// Texture allocation records its layout transition immediately. The event can arrive
-		// with the previous physical render pass still pending on the Vulkan encoder.
-		GeometryHold.flush(() -> "Vitrail feature layer allocation");
 		// Before the latch and not after, the same order ColorTargets.ensure keeps and for the
 		// reason written there: a minimised window is another size, and lifting a refusal on a size
 		// nothing is ever allocated at only makes the real size pay the failure twice.
@@ -236,8 +233,14 @@ final class FeatureLayer {
 			return null;
 		}
 
-		if (this.layer != null
-				&& (this.layer.width != width || this.layer.height != height)) {
+		boolean resize = this.layer != null
+				&& (this.layer.width != width || this.layer.height != height);
+		if (resize || this.layer == null || !GameRender.clearsFeaturesOnOpen()) {
+			// Texture allocation or standalone clear records immediately; flush any held pass first.
+			GeometryHold.flush(() -> "Vitrail feature layer allocation");
+		}
+
+		if (resize) {
 			this.layer.destroyBuffers();
 			this.layer = null;
 		}
@@ -261,7 +264,9 @@ final class FeatureLayer {
 			}
 		}
 
-		device.createCommandEncoder().clearColorTexture(this.layer.getColorTexture(), TRANSPARENT);
+		if (!GameRender.clearsFeaturesOnOpen()) {
+			device.createCommandEncoder().clearColorTexture(this.layer.getColorTexture(), TRANSPARENT);
+		}
 
 		return this.layer.getColorTextureView();
 	}

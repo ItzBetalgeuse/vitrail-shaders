@@ -373,14 +373,38 @@ public final class SettingsScreen extends Screen implements PackHost, ScreenHost
 		this.topLayer.clear();
 
 		// Iris's arrangement, ShaderPackScreen.java:218-226: the name and version on the bottom line,
-		// pushed up one by whatever has to be said under them.
+		// pushed up one by whatever has to be said under them. Long notes are ellipsized so they
+		// never collide with the centred bottom buttons, with the full wrapped text in a tooltip.
 		Component note = engineNote();
 		if (note.getString().isEmpty()) {
 			graphics.text(this.font, this.nameLine, 2, this.height - 10, WHITE);
 		} else {
-			graphics.text(this.font, note, 2, this.height - 10, WHITE);
+			int maxWidth = this.guiHidden ? this.width - 4 : Math.max(80, this.width / 2 - 158);
+			Component shown = ellipsizeNote(note, maxWidth);
+			int drawnWidth = this.font.width(shown);
+			graphics.text(this.font, shown, 2, this.height - 10, WHITE);
 			graphics.text(this.font, this.nameLine, 2, this.height - 20, WHITE);
+			if (shown != note && mouseX >= 2 && mouseX <= 2 + drawnWidth
+					&& mouseY >= this.height - 12 && mouseY <= this.height) {
+				graphics.setTooltipForNextFrame(
+						this.font.split(note, Math.min(320, Math.max(120, this.width - 20))),
+						mouseX, mouseY);
+			}
 		}
+	}
+
+	private Component ellipsizeNote(Component note, int maxWidth) {
+		if (this.font.width(note) <= maxWidth) {
+			return note;
+		}
+
+		int ellipsis = this.font.width("...");
+		if (maxWidth <= ellipsis) {
+			return Component.literal("...").withStyle(note.getStyle());
+		}
+
+		String clipped = this.font.plainSubstrByWidth(note.getString(), maxWidth - ellipsis);
+		return Component.literal(clipped + "...").withStyle(note.getStyle());
 	}
 
 	private void advanceFades() {

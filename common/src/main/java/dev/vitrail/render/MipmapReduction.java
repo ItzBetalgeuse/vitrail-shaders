@@ -6,6 +6,9 @@ import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.CommandEncoderBackend;
 import com.mojang.blaze3d.textures.GpuTexture;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Fills the mip chain of a colour target, or of the shadow map. Nothing of the pack takes part.
  * <p>
@@ -72,5 +75,64 @@ final class MipmapReduction {
 
 		return backend instanceof MipmapCommands commands
 				&& commands.vitrail$generateMipmaps(texture);
+	}
+
+	/**
+	 * Fills the mip chains of multiple images together, issuing one barrier per mip level across
+	 * the batch and one trailing barrier at the end.
+	 */
+	static boolean generateAll(CommandEncoder encoder, List<GpuTexture> textures) {
+		int count = textures.size();
+		if (count == 0) {
+			return false;
+		}
+
+		if (count == 1) {
+			return generate(encoder, textures.get(0));
+		}
+
+		GeometryHold.flush(() -> "a mip chain batch being filled");
+		CommandEncoderBackend backend = ((CommandEncoderAccessor) encoder).vitrail$backend();
+		if (backend instanceof MipmapCommands commands
+				&& commands.vitrail$generateMipmaps(textures)) {
+			return true;
+		}
+
+		boolean all = true;
+		for (int i = 0; i < count; i++) {
+			all &= generate(encoder, textures.get(i));
+		}
+
+		return all;
+	}
+
+	/**
+	 * Fills the mip chains of every multi-level surface in {@code surfaces} in one batched pass,
+	 * marking each completed surface as chain-written.
+	 */
+	static boolean generateSurfaces(CommandEncoder encoder, List<TargetSurface> surfaces) {
+		int count = surfaces.size();
+		if (count == 0) {
+			return false;
+		}
+
+		if (count == 1) {
+			return generate(encoder, surfaces.get(0));
+		}
+
+		List<GpuTexture> textures = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			textures.add(surfaces.get(i).texture());
+		}
+
+		if (!generateAll(encoder, textures)) {
+			return false;
+		}
+
+		for (int i = 0; i < count; i++) {
+			surfaces.get(i).chainWritten(true);
+		}
+
+		return true;
 	}
 }

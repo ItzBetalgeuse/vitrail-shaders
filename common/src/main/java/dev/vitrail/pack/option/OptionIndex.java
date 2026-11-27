@@ -37,7 +37,6 @@ public final class OptionIndex {
 	// as in "// render resolution multiplier [0.10 0.25]", and requiring the bracket first
 	// silently leaves those options with nothing to cycle through.
 	private static final Pattern VALUE_LIST = Pattern.compile("//[^\\[]*\\[(.*?)]");
-	private static final Pattern TRAILING_COMMENT = Pattern.compile("//.*");
 	// The reference's own strictness, detail for detail: no space between # and the keyword,
 	// the name alone, and nothing after it, so a trailing comment on the #ifdef line keeps it
 	// from counting as a reference there too. The name class is the one this index can hold;
@@ -66,14 +65,29 @@ public final class OptionIndex {
 		/** Reads one file's lines, {@code where} being the name a declaration is reported under. */
 		public void read(String where, List<String> lines) {
 			for (int i = 0; i < lines.size(); i++) {
-				PackOption option = parse(lines.get(i), where, i + 1);
-				if (option != null) {
-					this.found.putIfAbsent(option.name(), option);
-				}
+				String line = lines.get(i);
+				char first = firstNonWhitespace(line);
+				if (first == '#') {
+					PackOption option = parseDefine(line, where, i + 1);
+					if (option != null) {
+						this.found.putIfAbsent(option.name(), option);
+						continue;
+					}
 
-				Matcher conditional = CONDITIONAL.matcher(lines.get(i));
-				if (conditional.matches()) {
-					this.referenced.add(conditional.group(1));
+					Matcher conditional = CONDITIONAL.matcher(line);
+					if (conditional.matches()) {
+						this.referenced.add(conditional.group(1));
+					}
+				} else if (first == '/') {
+					PackOption option = parseDefine(line, where, i + 1);
+					if (option != null) {
+						this.found.putIfAbsent(option.name(), option);
+					}
+				} else if (first == 'c') {
+					PackOption option = parseConstant(line, where, i + 1);
+					if (option != null) {
+						this.found.putIfAbsent(option.name(), option);
+					}
 				}
 			}
 		}
@@ -83,30 +97,51 @@ public final class OptionIndex {
 		}
 	}
 
-	private static PackOption parse(String line, String where, int lineNumber) {
+	private static PackOption parseDefine(String line, String where, int lineNumber) {
 		Matcher define = DEFINE.matcher(line);
-		if (define.matches()) {
-			String rest = define.group(3);
-			String defaultText = TRAILING_COMMENT.matcher(rest).replaceAll("").trim();
-
-			// Empty means a bare switch. Anything else is a value, even without a list of
-			// allowed ones next to it, and even when it is a macro's parameter list.
-			return new PackOption(define.group(2),
-					defaultText.isEmpty() ? PackOption.Kind.TOGGLE : PackOption.Kind.VALUE,
-					defaultText, valueList(rest), define.group(1) != null, null, where, lineNumber);
+		if (!define.matches()) {
+			return null;
 		}
 
+		String rest = define.group(3);
+		int slash = rest.indexOf("//");
+		String defaultText = (slash >= 0 ? rest.substring(0, slash) : rest).trim();
+
+		// Empty means a bare switch. Anything else is a value, even without a list of
+		// allowed ones next to it, and even when it is a macro's parameter list.
+		return new PackOption(define.group(2),
+				defaultText.isEmpty() ? PackOption.Kind.TOGGLE : PackOption.Kind.VALUE,
+				defaultText, valueList(rest), define.group(1) != null, null, where, lineNumber);
+	}
+
+	private static PackOption parseConstant(String line, String where, int lineNumber) {
 		Matcher constant = CONSTANT.matcher(line);
-		if (constant.matches()) {
-			return new PackOption(constant.group(2), PackOption.Kind.CONST, constant.group(3).trim(),
-					valueList(constant.group(4)), false, constant.group(1), where, lineNumber);
+		if (!constant.matches()) {
+			return null;
 		}
 
-		return null;
+		return new PackOption(constant.group(2), PackOption.Kind.CONST, constant.group(3).trim(),
+				valueList(constant.group(4)), false, constant.group(1), where, lineNumber);
+	}
+
+	private static char firstNonWhitespace(String line) {
+		int length = line.length();
+		for (int i = 0; i < length; i++) {
+			char c = line.charAt(i);
+			if (!Character.isWhitespace(c)) {
+				return c;
+			}
+		}
+
+		return 0;
 	}
 
 	/** The allowed values a pack offers in a trailing {@code //[a b c]} comment. */
 	private static List<String> valueList(String text) {
+		if (text.indexOf('[') < 0) {
+			return List.of();
+		}
+
 		Matcher list = VALUE_LIST.matcher(text);
 		if (!list.find()) {
 			return List.of();

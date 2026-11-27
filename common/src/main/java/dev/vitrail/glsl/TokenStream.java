@@ -32,7 +32,7 @@ final class TokenStream implements Iterable<Token> {
 	 */
 	private static final int MAX_STATEMENT_TOKENS = 4096;
 
-	private final List<Token> tokens;
+	private List<Token> tokens;
 
 	/** The parameter list {@link #functionEnd} last answered for, and its answer. */
 	private int functionEndFor = -1;
@@ -42,7 +42,7 @@ final class TokenStream implements Iterable<Token> {
 	private int[] lineTable;
 
 	TokenStream(List<Token> tokens) {
-		this.tokens = new ArrayList<>(tokens);
+		this.tokens = tokens instanceof ArrayList<Token> ? tokens : new ArrayList<>(tokens);
 	}
 
 	int size() {
@@ -109,8 +109,7 @@ final class TokenStream implements Iterable<Token> {
 			}
 		}
 
-		this.tokens.clear();
-		this.tokens.addAll(rebuilt);
+		this.tokens = rebuilt;
 	}
 
 	/**
@@ -155,8 +154,7 @@ final class TokenStream implements Iterable<Token> {
 			}
 		}
 
-		this.tokens.clear();
-		this.tokens.addAll(rebuilt);
+		this.tokens = rebuilt;
 	}
 
 	void replace(int index, String text) {
@@ -218,11 +216,26 @@ final class TokenStream implements Iterable<Token> {
 	 */
 	private void set(int index, Token token) {
 		this.functionEndFor = -1;
-		if (breaks(this.tokens.get(index).text()) != breaks(token.text())) {
+		Token previous = this.tokens.get(index);
+		if (this.lineTable != null && tokenBreaks(previous) != tokenBreaks(token)) {
 			this.lineTable = null;
 		}
 
 		this.tokens.set(index, token);
+	}
+
+	private static int tokenBreaks(Token token) {
+		Kind kind = token.kind();
+		if (kind == Kind.NEWLINE) {
+			return 1;
+		}
+
+		if (kind == Kind.IDENTIFIER || kind == Kind.NUMBER || kind == Kind.OPERATOR
+				|| kind == Kind.HASH) {
+			return 0;
+		}
+
+		return breaks(token.text());
 	}
 
 	private static int breaks(String text) {
@@ -324,12 +337,13 @@ final class TokenStream implements Iterable<Token> {
 			return this.lineTable;
 		}
 
-		int[] lines = new int[this.tokens.size()];
+		int size = this.tokens.size();
+		int[] lines = new int[size];
 		int line = 0;
 
-		for (int index = 0; index < this.tokens.size(); index++) {
+		for (int index = 0; index < size; index++) {
 			lines[index] = line;
-			line += breaks(this.tokens.get(index).text());
+			line += tokenBreaks(this.tokens.get(index));
 		}
 
 		this.lineTable = lines;

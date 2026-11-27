@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -55,6 +56,8 @@ public final class ShaderPackSource implements AutoCloseable {
 
 	/** How much of a file is read before it is allowed to be called binary. */
 	private static final int BINARY_PROBE = 4096;
+
+	private static final Pattern LINE_BREAK = Pattern.compile("\r\n|\n|\r");
 
 	/**
 	 * How many packs have been opened since the game started, which a load reports the difference
@@ -114,6 +117,10 @@ public final class ShaderPackSource implements AutoCloseable {
 	 * to the one thread that reads through this opening.
 	 */
 	private final Map<Object, Object> derived = new HashMap<>();
+
+	/** Cached sorted walks of {@link #shadersRoot}, populated once per opening on demand. */
+	private List<Path> cachedSourceFiles;
+	private List<Path> cachedOtherFiles;
 
 	private int caseInsensitiveHits;
 
@@ -256,14 +263,12 @@ public final class ShaderPackSource implements AutoCloseable {
 	 * declare the same setting twice.
 	 */
 	public List<Path> sourceFiles() throws IOException {
-		try (Stream<Path> tree = Files.walk(this.shadersRoot)) {
-			List<Path> files = new ArrayList<>(tree.filter(Files::isRegularFile)
-					.filter(path -> SOURCE_EXTENSIONS.contains(extensionOf(path)))
-					.toList());
-			files.sort(Comparator.comparing(this::rel));
-
-			return List.copyOf(files);
+		if (this.cachedSourceFiles != null) {
+			return this.cachedSourceFiles;
 		}
+
+		walkFiles();
+		return this.cachedSourceFiles;
 	}
 
 	/**
@@ -281,17 +286,31 @@ public final class ShaderPackSource implements AutoCloseable {
 	 * nothing can read a name out of it.
 	 */
 	public List<Path> otherFiles() throws IOException {
-		Set<Path> sources = Set.copyOf(sourceFiles());
-
-		try (Stream<Path> tree = Files.walk(this.shadersRoot)) {
-			List<Path> files = new ArrayList<>(tree.filter(Files::isRegularFile)
-					.filter(path -> !sources.contains(path))
-					.filter(this::withinCeiling)
-					.toList());
-			files.sort(Comparator.comparing(this::rel));
-
-			return List.copyOf(files);
+		if (this.cachedOtherFiles != null) {
+			return this.cachedOtherFiles;
 		}
+
+		walkFiles();
+		return this.cachedOtherFiles;
+	}
+
+	private void walkFiles() throws IOException {
+		List<Path> sources = new ArrayList<>();
+		List<Path> others = new ArrayList<>();
+		try (Stream<Path> tree = Files.walk(this.shadersRoot)) {
+			tree.filter(Files::isRegularFile).forEach(path -> {
+				if (SOURCE_EXTENSIONS.contains(extensionOf(path))) {
+					sources.add(path);
+				} else if (withinCeiling(path)) {
+					others.add(path);
+				}
+			});
+		}
+
+		sources.sort(Comparator.comparing(this::rel));
+		others.sort(Comparator.comparing(this::rel));
+		this.cachedSourceFiles = List.copyOf(sources);
+		this.cachedOtherFiles = List.copyOf(others);
 	}
 
 	/**
@@ -383,7 +402,7 @@ public final class ShaderPackSource implements AutoCloseable {
 
 		// Splitting on a lone carriage return as well: some pack files still carry classic Mac
 		// line endings, and treating such a file as one long line loses every directive in it.
-		List<String> lines = List.of(text.split("\r\n|\n|\r", -1));
+		List<String> lines = List.of(LINE_BREAK.split(text, -1));
 		this.linesByFile.put(relative, lines);
 
 		return lines;
@@ -408,7 +427,13 @@ public final class ShaderPackSource implements AutoCloseable {
 	}
 
 	private static String withoutLeadingSlash(String spec) {
-		return spec.replaceAll("^/+", "");
+		int start = 0;
+		int length = spec.length();
+		while (start < length && spec.charAt(start) == '/') {
+			start++;
+		}
+
+		return start == 0 ? spec : spec.substring(start);
 	}
 
 	/** Resolves a path written without a leading slash, which means next to the including file. */

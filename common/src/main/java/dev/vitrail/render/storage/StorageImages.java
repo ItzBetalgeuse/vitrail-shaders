@@ -182,8 +182,19 @@ public final class StorageImages implements AutoCloseable {
 	}
 
 	private Bound lookup(String name) {
+		if (this.bindings.isEmpty()) {
+			return null;
+		}
+
 		Bound ordinary = this.bindings.get(name);
-		if (ordinary != null) return ordinary;
+		if (ordinary != null) {
+			return ordinary;
+		}
+
+		if (!name.startsWith("ofCustomImageView_")) {
+			return null;
+		}
+
 		Bound cached = this.typedBindings.get(name);
 		if (cached != null) return cached;
 		var request = CustomImageView.parse(name);
@@ -572,44 +583,51 @@ public final class StorageImages implements AutoCloseable {
 		}
 
 		List<Allocated> born = new ArrayList<>();
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			for (Allocated image : this.allocated) {
-				// Only the images created since the last pass here. An UNDEFINED transition
-				// DISCARDS contents, so re-running it over a surviving absolute volume on a
-				// window resize would throw away the floodfill the frames carry forward.
-				if (image.laidOut) {
-					continue;
-				}
+		int barrierCount = 0;
+		for (Allocated image : this.allocated) {
+			// Only the images created since the last pass here. An UNDEFINED transition
+			// DISCARDS contents, so re-running it over a surviving absolute volume on a
+			// window resize would throw away the floodfill the frames carry forward.
+			if (image.laidOut) {
+				continue;
+			}
 
-				image.laidOut = true;
-				born.add(image);
-				// The scratch beside its image and in the same breath: it is a transfer end of the
-				// same volume, so it has to leave UNDEFINED before the first copy names it, and a
-				// copy is the only thing that ever will.
-				int count = image.scratch == 0L ? 1 : 2;
-				VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(count, stack)
-						.sType$Default();
-				for (int at = 0; at < count; at++) {
-					VkImageMemoryBarrier barrier = barriers.get(at);
-					barrier.sType$Default();
-					barrier.oldLayout(VK12.VK_IMAGE_LAYOUT_UNDEFINED);
-					barrier.newLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
-					barrier.srcAccessMask(0);
-					barrier.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT
-							| VK12.VK_ACCESS_SHADER_WRITE_BIT
-							| VK12.VK_ACCESS_TRANSFER_WRITE_BIT
-							| VK12.VK_ACCESS_TRANSFER_READ_BIT);
-					barrier.srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED);
-					barrier.dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED);
-					barrier.image(at == 0 ? image.image : image.scratch);
-					barrier.subresourceRange().set(VK12.VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+			image.laidOut = true;
+			born.add(image);
+			// The scratch beside its image and in the same breath: it is a transfer end of the
+			// same volume, so it has to leave UNDEFINED before the first copy names it, and a
+			// copy is the only thing that ever will.
+			barrierCount += image.scratch == 0L ? 1 : 2;
+		}
+
+		if (barrierCount > 0) {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				VkImageMemoryBarrier.Buffer barriers =
+						VkImageMemoryBarrier.calloc(barrierCount, stack);
+				int at = 0;
+				for (Allocated image : born) {
+					int count = image.scratch == 0L ? 1 : 2;
+					for (int side = 0; side < count; side++) {
+						VkImageMemoryBarrier barrier = barriers.get(at++);
+						barrier.sType$Default();
+						barrier.oldLayout(VK12.VK_IMAGE_LAYOUT_UNDEFINED);
+						barrier.newLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
+						barrier.srcAccessMask(0);
+						barrier.dstAccessMask(VK12.VK_ACCESS_SHADER_READ_BIT
+								| VK12.VK_ACCESS_SHADER_WRITE_BIT
+								| VK12.VK_ACCESS_TRANSFER_WRITE_BIT
+								| VK12.VK_ACCESS_TRANSFER_READ_BIT);
+						barrier.srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED);
+						barrier.dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED);
+						barrier.image(side == 0 ? image.image : image.scratch);
+						barrier.subresourceRange().set(VK12.VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+					}
 				}
 
 				VK12.vkCmdPipelineBarrier(commands, VK12.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 						VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, null, null, barriers);
+				clearBornImages(commands, stack, born);
 			}
-
-			clearBornImages(commands, stack, born);
 		}
 
 		this.laidOut = true;

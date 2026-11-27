@@ -48,17 +48,17 @@ public final class DrawBuffers {
 	 * be declared.
 	 */
 	public static List<Integer> parse(IncludeExpander.ExpandedUnit unit) {
-		String text = liveText(unit);
-		int drawBuffersAt = directiveStart(text, "DRAWBUFFERS");
-		int renderTargetsAt = directiveStart(text, "RENDERTARGETS");
+		Match drawBuffers = findLast(unit, "DRAWBUFFERS:");
+		Match renderTargets = findLast(unit, "RENDERTARGETS:");
 
-		if (drawBuffersAt < 0 && renderTargetsAt < 0) {
+		if (drawBuffers == null && renderTargets == null) {
 			return List.of();
 		}
 
-		boolean runTogether = drawBuffersAt > renderTargetsAt;
-		String value = directiveValue(text, runTogether ? drawBuffersAt : renderTargetsAt,
-				runTogether ? "DRAWBUFFERS" : "RENDERTARGETS");
+		boolean runTogether = renderTargets == null
+				|| (drawBuffers != null && drawBuffers.after(renderTargets));
+		Match chosen = runTogether ? drawBuffers : renderTargets;
+		String value = directiveValue(unit, chosen, runTogether ? "DRAWBUFFERS:" : "RENDERTARGETS:");
 		if (value == null) {
 			return List.of();
 		}
@@ -123,44 +123,88 @@ public final class DrawBuffers {
 		return declared.stream().anyMatch(index -> index >= existing) ? PAIR : List.copyOf(declared);
 	}
 
+	private record Match(int line, int column) {
+
+		boolean after(Match other) {
+			return this.line > other.line || (this.line == other.line && this.column > other.column);
+		}
+	}
+
 	/**
-	 * The unit with every dead line blanked out. Blanked and not dropped, so that a directive keeps
-	 * the column it was written in and nothing ends up glued to the line above it.
+	 * Reverse-scans live lines for the last occurrence of {@code needle} without concatenating the
+	 * whole expanded unit into a temporary string. Matches Iris's exact rule: if the last occurrence
+	 * is not immediately preceded by {@code /*} (ignoring whitespace across live lines and blanked
+	 * dead lines), nothing falls back to an earlier occurrence.
 	 */
-	private static String liveText(IncludeExpander.ExpandedUnit unit) {
+	private static Match findLast(IncludeExpander.ExpandedUnit unit, String needle) {
 		List<String> lines = unit.lines();
-		StringBuilder text = new StringBuilder();
-
-		for (int line = 0; line < lines.size(); line++) {
-			if (line > 0) {
-				text.append('\n');
+		for (int line = lines.size() - 1; line >= 0; line--) {
+			if (!unit.isLive(line)) {
+				continue;
 			}
 
-			if (unit.isLive(line)) {
-				text.append(lines.get(line));
+			int col = lines.get(line).lastIndexOf(needle);
+			if (col >= 0) {
+				return precededByBlockCommentOpen(unit, line, col) ? new Match(line, col) : null;
 			}
 		}
 
-		return text.toString();
+		return null;
 	}
 
-	/** Where the winning occurrence of a directive begins, or -1 if the file has none usable. */
-	private static int directiveStart(String text, String name) {
-		int at = text.lastIndexOf(name + ":");
-		if (at < 0) {
-			return -1;
+	private static boolean precededByBlockCommentOpen(IncludeExpander.ExpandedUnit unit,
+			int matchLine, int matchCol) {
+		List<String> lines = unit.lines();
+		for (int line = matchLine; line >= 0; line--) {
+			if (!unit.isLive(line)) {
+				continue;
+			}
+
+			String text = lines.get(line);
+			int idx = line == matchLine ? matchCol - 1 : text.length() - 1;
+			while (idx >= 0 && Character.isWhitespace(text.charAt(idx))) {
+				idx--;
+			}
+
+			if (idx < 0) {
+				continue;
+			}
+
+			return idx >= 1 && text.charAt(idx) == '*' && text.charAt(idx - 1) == '/';
 		}
 
-		// The directive has to be the first thing in a block comment. A line comment does not
-		// count, and neither does a directive with prose in front of it on the same line.
-		return text.substring(0, at).stripTrailing().endsWith("/*") ? at : -1;
+		return false;
 	}
 
-	private static String directiveValue(String text, int at, String name) {
-		String rest = text.substring(at + name.length() + 1);
-		int close = rest.indexOf("*/");
+	private static String directiveValue(IncludeExpander.ExpandedUnit unit, Match match,
+			String needle) {
+		List<String> lines = unit.lines();
+		String firstLine = lines.get(match.line());
+		int start = match.column() + needle.length();
+		int close = firstLine.indexOf("*/", start);
+		if (close >= 0) {
+			return firstLine.substring(start, close).trim();
+		}
 
-		return close < 0 ? null : rest.substring(0, close).trim();
+		StringBuilder rest = new StringBuilder(firstLine.length() - start + 32);
+		rest.append(firstLine, start, firstLine.length());
+		for (int line = match.line() + 1; line < lines.size(); line++) {
+			rest.append('\n');
+			if (!unit.isLive(line)) {
+				continue;
+			}
+
+			String text = lines.get(line);
+			int end = text.indexOf("*/");
+			if (end >= 0) {
+				rest.append(text, 0, end);
+				return rest.toString().trim();
+			}
+
+			rest.append(text);
+		}
+
+		return null;
 	}
 
 	private static void addRenderTarget(List<Integer> slots, String text) {

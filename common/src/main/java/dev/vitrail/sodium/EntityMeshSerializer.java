@@ -136,31 +136,30 @@ public final class EntityMeshSerializer implements VertexSerializer {
 			long fourth = third + WRITTEN;
 
 			int normal = MemoryUtil.memGetInt(from + NORMAL);
-			float midU = (MemoryUtil.memGetFloat(from + TEX_COORD)
-					+ MemoryUtil.memGetFloat(second + TEX_COORD)
-					+ MemoryUtil.memGetFloat(third + TEX_COORD)
-					+ MemoryUtil.memGetFloat(fourth + TEX_COORD)) * 0.25F;
-			float midV = (MemoryUtil.memGetFloat(from + TEX_COORD + 4L)
-					+ MemoryUtil.memGetFloat(second + TEX_COORD + 4L)
-					+ MemoryUtil.memGetFloat(third + TEX_COORD + 4L)
-					+ MemoryUtil.memGetFloat(fourth + TEX_COORD + 4L)) * 0.25F;
+			float u0 = MemoryUtil.memGetFloat(from + TEX_COORD);
+			float v0 = MemoryUtil.memGetFloat(from + TEX_COORD + 4L);
+			float u1 = MemoryUtil.memGetFloat(second + TEX_COORD);
+			float v1 = MemoryUtil.memGetFloat(second + TEX_COORD + 4L);
+			float u2 = MemoryUtil.memGetFloat(third + TEX_COORD);
+			float v2 = MemoryUtil.memGetFloat(third + TEX_COORD + 4L);
+			float u3 = MemoryUtil.memGetFloat(fourth + TEX_COORD);
+			float v3 = MemoryUtil.memGetFloat(fourth + TEX_COORD + 4L);
+			float midU = (u0 + u1 + u2 + u3) * 0.25F;
+			float midV = (v0 + v1 + v2 + v3) * 0.25F;
 			int tangent = EntityFrame.tangent(EntityFrame.unpack(normal, 0),
 					EntityFrame.unpack(normal, 1), EntityFrame.unpack(normal, 2), false,
 					MemoryUtil.memGetFloat(from + POSITION),
 					MemoryUtil.memGetFloat(from + POSITION + 4L),
 					MemoryUtil.memGetFloat(from + POSITION + 8L),
-					MemoryUtil.memGetFloat(from + TEX_COORD),
-					MemoryUtil.memGetFloat(from + TEX_COORD + 4L),
+					u0, v0,
 					MemoryUtil.memGetFloat(second + POSITION),
 					MemoryUtil.memGetFloat(second + POSITION + 4L),
 					MemoryUtil.memGetFloat(second + POSITION + 8L),
-					MemoryUtil.memGetFloat(second + TEX_COORD),
-					MemoryUtil.memGetFloat(second + TEX_COORD + 4L),
+					u1, v1,
 					MemoryUtil.memGetFloat(third + POSITION),
 					MemoryUtil.memGetFloat(third + POSITION + 4L),
 					MemoryUtil.memGetFloat(third + POSITION + 8L),
-					MemoryUtil.memGetFloat(third + TEX_COORD),
-					MemoryUtil.memGetFloat(third + TEX_COORD + 4L));
+					u2, v2);
 
 			for (int corner = 0; corner < 4; corner++) {
 				copy(from, into, entity, blockEntity, item);

@@ -407,6 +407,11 @@ public final class HandDraw {
 			return;
 		}
 
+		if (which == Half.TRANSLUCENT
+				&& !GameRender.hasTranslucentHand(gameRenderer, HandDraw::translucent)) {
+			return;
+		}
+
 		// The same partial tick the game hands its own call, taken from the same place: the hand
 		// animation is measured on the camera entity and not on the world clock, and the two part
 		// company at every tick boundary.

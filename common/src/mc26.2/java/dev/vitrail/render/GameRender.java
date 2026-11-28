@@ -20,10 +20,14 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
+import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 
+import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -52,6 +56,20 @@ public final class GameRender {
 	}
 
 	/**
+	 * Whether the feature layer is cleared via load-op on its first lazy render pass rather than
+	 * through a standalone {@code clearColorTexture}. False on 26.2, where each immediate draw opens
+	 * its own pass onto the overridden layer.
+	 */
+	public static boolean clearsFeaturesOnOpen() {
+		return false;
+	}
+
+	/** No-op on 26.2, where {@link FeatureLayer#open} clears the layer up front. */
+	public static Optional<Vector4fc> takeFeaturesClear(GpuTextureView target) {
+		return Optional.empty();
+	}
+
+	/**
 	 * Sends every draw of the game's features into these two images until
 	 * {@link #endFeatureRedirect()}, through the game's own overrides.
 	 */
@@ -60,10 +78,15 @@ public final class GameRender {
 		RenderSystem.outputDepthTextureOverride = depth;
 	}
 
-	/** Puts the game's draws back on the targets they name. Safe where nothing was redirected. */
-	public static void endFeatureRedirect() {
+	/**
+	 * Puts the game's draws back on the targets they name. Safe where nothing was redirected.
+	 *
+	 * @return true on 26.2 so {@link FeatureLayer#compose} runs as before
+	 */
+	public static boolean endFeatureRedirect() {
 		RenderSystem.outputColorTextureOverride = null;
 		RenderSystem.outputDepthTextureOverride = null;
+		return true;
 	}
 
 	/**
@@ -123,6 +146,16 @@ public final class GameRender {
 	public static void submitHands(GameRenderer gameRenderer, float partialTicks, PoseStack pose,
 			SubmitNodeCollector into, LocalPlayer player, int light) {
 		gameRenderer.itemInHandRenderer.submitHandsWithItems(partialTicks, pose, into, player, light);
+	}
+
+	/**
+	 * Returns true on 26.2 unless a specific hand check is needed, keeping the existing two-pass
+	 * hand submission behaviour.
+	 */
+	public static boolean hasTranslucentHand(GameRenderer gameRenderer, Predicate<ItemStack> test) {
+		LocalPlayer player = Minecraft.getInstance().player;
+		return player != null && (test.test(player.getMainHandItem())
+				|| test.test(player.getOffhandItem()));
 	}
 
 	/**

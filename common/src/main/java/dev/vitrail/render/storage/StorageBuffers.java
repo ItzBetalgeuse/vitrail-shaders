@@ -41,9 +41,9 @@ import java.util.List;
  */
 public final class StorageBuffers implements AutoCloseable {
 
-	private static volatile StorageBuffers current = none();
-
 	private static final Bound[] NO_BINDINGS = new Bound[0];
+
+	private static volatile StorageBuffers current = none();
 
 	private final BufferObject.Reading declared;
 	private final List<Allocated> allocated = new ArrayList<>();

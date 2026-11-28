@@ -19,6 +19,10 @@ public final class SodiumApi {
 	private SodiumApi() {
 	}
 
+	/** No-op on 26.2, where Sodium prepares each layer inside {@code drawChunkLayer}. */
+	public static void beginShadowStage() {
+	}
+
 	/**
 	 * Draws one group of chunk layers for the light's walk, inside {@code TerrainDraw.shadowPass}.
 	 * On this game Sodium opens the render pass itself, one per terrain pass of the group, and the

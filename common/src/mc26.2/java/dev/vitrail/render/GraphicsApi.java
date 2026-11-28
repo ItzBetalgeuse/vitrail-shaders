@@ -72,6 +72,13 @@ public final class GraphicsApi {
 	}
 
 	/**
+	 * On 26.2 compiled pipelines live on the device cache rather than in {@code GraphicsApi}.
+	 */
+	public static @Nullable CompiledRenderPipeline held(RenderPipeline pipeline) {
+		return null;
+	}
+
+	/**
 	 * A shader source answering by id and stage out of a function, which on this game is all a
 	 * source is.
 	 */

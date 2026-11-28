@@ -13,6 +13,7 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderPassDescriptor;
+import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import net.minecraft.client.Minecraft;
 import net.caffeinemc.mods.sodium.client.gui.SodiumOptions;
@@ -63,6 +64,12 @@ public abstract class MixinDefaultChunkRenderer {
 	@Inject(method = "rotate", at = @At("RETURN"), require = 1)
 	private void vitrail$rotateEnd(CallbackInfo ci) {
 		RingTimings.endRotate();
+	}
+
+	@Inject(method = "render", at = @At("HEAD"), require = 1)
+	private void vitrail$sampler(CallbackInfo callback,
+			@Local(argsOnly = true) GpuSampler terrainSampler) {
+		TerrainDraw.sampler(terrainSampler);
 	}
 
 	/**

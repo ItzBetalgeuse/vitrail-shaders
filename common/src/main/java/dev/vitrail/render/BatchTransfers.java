@@ -8,6 +8,7 @@ import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.CommandEncoderBackend;
 import com.mojang.blaze3d.textures.GpuTexture;
 import org.joml.Vector4fc;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -57,8 +58,17 @@ final class BatchTransfers {
 	 */
 	static void clearAll(CommandEncoder encoder, List<GpuTexture> textures,
 			List<Vector4fc> colours) {
+		clearAll(encoder, textures, colours, null, 0.0);
+	}
+
+	/**
+	 * Clears every mip level of every {@code (textures[i], colours[i])} pair and an optional depth
+	 * texture as one Vulkan transfer batch with a single trailing narrow barrier.
+	 */
+	static void clearAll(CommandEncoder encoder, List<GpuTexture> textures,
+			List<Vector4fc> colours, @Nullable GpuTexture depth, double depthValue) {
 		int count = textures.size();
-		if (count == 0) {
+		if (count == 0 && depth == null) {
 			return;
 		}
 
@@ -67,8 +77,9 @@ final class BatchTransfers {
 		GpuRecording.endPass(encoder);
 		CommandEncoderBackend backend = ((CommandEncoderAccessor) encoder).vitrail$backend();
 		if (backend instanceof MipmapCommands commands
-				&& commands.vitrail$clearColorTextures(textures, colours)) {
-			for (int i = 0; i < count; i++) {
+				&& commands.vitrail$clearTargets(textures, colours, depth, depthValue)) {
+			int total = count + (depth != null ? 1 : 0);
+			for (int i = 0; i < total; i++) {
 				PassTimings.censusClear();
 			}
 
@@ -77,6 +88,10 @@ final class BatchTransfers {
 
 		for (int i = 0; i < count; i++) {
 			encoder.clearColorTexture(textures.get(i), colours.get(i));
+		}
+
+		if (depth != null) {
+			encoder.clearDepthTexture(depth, depthValue);
 		}
 	}
 }

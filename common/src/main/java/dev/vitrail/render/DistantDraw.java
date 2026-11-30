@@ -19,7 +19,6 @@ import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.DepthStencilState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -211,8 +210,7 @@ public final class DistantDraw extends FamilyDraw {
 	private static final String SEED_FAR = "InFar";
 	private static final String SEED_BLOCK = "OfDistantOcclusion";
 
-	/** One vec2 under std140, which is what the slot HOLDS; how far apart slots start is the
-	 * device's answer and {@link Occlusion#slotBytes} alone carries it. */
+	/** One vec2 under std140, aligned inside {@link FrameUniformRing}. */
 	private static final int SEED_BLOCK_BYTES = 16;
 
 	/** Two triangles, the quad every full screen pass of this engine draws. */
@@ -375,15 +373,6 @@ public final class DistantDraw extends FamilyDraw {
 	 * It outlives the pack for the reason the ring above does.
 	 */
 	private static final Corners SHADOW_CORNERS = new Corners("Vitrail far terrain shadow sections");
-
-	/**
-	 * The one slot a frame the seeding pass reads its pair out of.
-	 * <p>
-	 * Static and never closed on a pack load, for the reason the two rings above are not: a load
-	 * tears the chain down in the middle of a frame whose passes already hold slices of it. It
-	 * costs a few dozen bytes and it turns where they turn.
-	 */
-	private static final Occlusion OCCLUSION = new Occlusion();
 
 	/** What DH has handed over on the frame being drawn, one list per half of its geometry. */
 	private List<DhLods.Section> opaqueSections = List.of();
@@ -598,7 +587,7 @@ public final class DistantDraw extends FamilyDraw {
 		}
 	}
 
-	private boolean seed(GpuDevice device, RenderTarget main, GpuBuffer quad) {
+	private boolean seed(GpuDevice device, RenderTarget main, GpuBufferSlice quad) {
 		GpuTextureView world = main.getDepthTextureView();
 		// The two sizes agree by construction, {@link #record} having just called ensureDepth on
 		// this very target, and the comparison stands as the precondition of a pass that samples
@@ -625,7 +614,10 @@ public final class DistantDraw extends FamilyDraw {
 			return false;
 		}
 
-		GpuBufferSlice block = OCCLUSION.write(device, pair);
+		GpuBufferSlice block = FrameUniformRing.allocate(device, SEED_BLOCK_BYTES);
+		try (GpuBufferSlice.MappedView view = block.map(false, true)) {
+			view.data().putFloat(pair.x).putFloat(pair.y);
+		}
 
 		// Neither attachment is cleared, and neither needs to be: the draw covers both whole, the
 		// depth test being ALWAYS and the colour written on every texel.
@@ -634,7 +626,7 @@ public final class DistantDraw extends FamilyDraw {
 				java.util.OptionalDouble.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			pass.setUniform(SEED_BLOCK, block);
 			// NEAREST on both, and it is what makes this a rewrite of the value rather than of the
 			// image: one destination texel covers one source texel in each.
@@ -720,7 +712,7 @@ public final class DistantDraw extends FamilyDraw {
 					}
 
 					pass.setIndexBuffer(piece.indices(), IndexType.INT);
-					pass.setVertexBuffer(0, piece.vertices().slice());
+					pass.setVertexBuffer(0, piece.verticesSlice());
 					pass.drawIndexed(piece.indexCount(), 1, 0, 0, 0);
 				}
 			}
@@ -891,7 +883,7 @@ public final class DistantDraw extends FamilyDraw {
 					}
 
 					pass.setIndexBuffer(piece.indices(), IndexType.INT);
-					pass.setVertexBuffer(0, piece.vertices().slice());
+					pass.setVertexBuffer(0, piece.verticesSlice());
 					pass.drawIndexed(piece.indexCount(), 1, 0, 0, 0);
 				}
 			}
@@ -1282,7 +1274,6 @@ public final class DistantDraw extends FamilyDraw {
 		this.waterSections = List.of();
 		CORNERS.rotate();
 		SHADOW_CORNERS.rotate();
-		OCCLUSION.rotate();
 		if (this.read) {
 			this.programs.values().forEach(DistantProgram::rotate);
 		}
@@ -1323,7 +1314,6 @@ public final class DistantDraw extends FamilyDraw {
 	static void close() {
 		CORNERS.close();
 		SHADOW_CORNERS.close();
-		OCCLUSION.close();
 	}
 
 	private void releaseBlended() {
@@ -1376,6 +1366,11 @@ public final class DistantDraw extends FamilyDraw {
 
 		private MappableRingBuffer buffer;
 		private int slots;
+		private int stride;
+
+		/** Per-ring-buffer cached slices (3 buffers in {@link MappableRingBuffer}) avoiding per-section allocations. */
+		private final GpuBuffer[] sliceBuffers = new GpuBuffer[3];
+		private final GpuBufferSlice[][] sliceTables = new GpuBufferSlice[3][];
 
 		/** How many slots this frame has already written, which is where the next half starts. */
 		private int used;
@@ -1392,49 +1387,11 @@ public final class DistantDraw extends FamilyDraw {
 			this.label = label;
 		}
 
-		/**
-		 * Writes every section's corner, relative to the camera, into one slot each.
-		 * <p>
-		 * <strong>Appended to what this frame has already written rather than written from the
-		 * start</strong>, and the reason is that a frame has two halves and one buffer. The pass of
-		 * the first half is RECORDED and not executed: it holds slices of this buffer, so slots the
-		 * second half wrote over would be the ones the first half draws from, and the two halves do
-		 * not see the same sections - a section carrying only water is in one list and not the
-		 * other, so slot for slot the two lists are not the same sections at all.
-		 * <p>
-		 * <strong>And the second mapping of one frame keeps what the first wrote, which is the
-		 * game's own arithmetic rather than a habit of ours.</strong> The ring hands the same buffer
-		 * object back until it turns, {@code MappableRingBuffer.currentBuffer} indexing an array it
-		 * only advances in {@code rotate}; and mapping one is a {@code vmaMapMemory} onto the live
-		 * allocation, the write flag being tested against the buffer's usage and nothing else
-		 * ({@code com/mojang/blaze3d/vulkan/VulkanGpuBuffer.java:118-146}). There is no orphaning
-		 * and no staging copy for a second mapping to start empty from.
-		 *
-		 * @param camera where the pass this belongs to measures its geometry from, which is the
-		 *               game's own camera and not DH's copy of it: everything else this engine
-		 *               places is placed against the game's, and a far terrain placed against a
-		 *               second reading of the same position would stand a fraction of a block away
-		 *               from the near terrain it meets
-		 * @return the slot this half's first section landed in, or -1 when there was no room left
-		 *         for it
-		 */
 		int write(GpuDevice device, List<DhLods.Section> sections, Vec3 camera) {
 			int stride = slotBytes(device);
-			// Room for BOTH halves and not for the one at hand, which is the whole reason the wanted
-			// count is doubled at the head of a frame: the second half of a frame cannot be given a
-			// wider buffer, the first half already holding slices of the one that stands. Sized off
-			// the half in hand alone, a frame whose two halves each carry sixty sections would fit
-			// the first and refuse the second on every frame for as long as the horizon stayed that
-			// wide. The peak covers the case the doubling cannot: a second half wider than twice the
-			// first is refused once, and the frame after allocates what the refused frame really
-			// spent.
 			int wanted = Math.max(this.peak,
 					this.used == 0 ? 2 * sections.size() : this.used + sections.size());
-			if (this.buffer == null || this.slots < wanted) {
-				// Not while a half of this frame is already drawn from it: closing the buffer that
-				// pass holds slices of would pull the ground out from under a recorded draw. The
-				// caller says so, and the refusal itself teaches the width: the next frame allocates
-				// what this one wanted rather than a guess that already fell short once.
+			if (this.buffer == null || this.slots < wanted || this.stride != stride) {
 				if (this.used > 0) {
 					this.peak = Math.max(this.peak, wanted);
 
@@ -1445,8 +1402,8 @@ public final class DistantDraw extends FamilyDraw {
 					this.buffer.close();
 				}
 
-				// In steps rather than to the exact count, so that a player walking into a wider
-				// horizon does not reallocate on every frame.
+				clearSliceCache();
+				this.stride = stride;
 				this.slots = Math.max(64, Mth.smallestEncompassingPowerOfTwo(wanted));
 				this.buffer = new MappableRingBuffer(() -> this.label,
 						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, this.slots * stride);
@@ -1458,10 +1415,9 @@ public final class DistantDraw extends FamilyDraw {
 				for (int index = 0; index < sections.size(); index++) {
 					DhLods.Section section = sections.get(index);
 					data.position((base + index) * stride);
-					Std140Builder.intoBuffer(data).putVec3(
-							(float) (section.x() - camera.x),
-							(float) (section.y() - camera.y),
-							(float) (section.z() - camera.z));
+					data.putFloat((float) (section.x() - camera.x))
+							.putFloat((float) (section.y() - camera.y))
+							.putFloat((float) (section.z() - camera.z));
 				}
 			}
 
@@ -1470,9 +1426,42 @@ public final class DistantDraw extends FamilyDraw {
 			return base;
 		}
 
-		/** The slot one section was written into, as the pass binds it. */
+		/** The slot one section was written into, cached per ring buffer to avoid per-section slices. */
 		GpuBufferSlice slot(GpuDevice device, int index) {
-			return this.buffer.currentBuffer().slice((long) index * slotBytes(device), BLOCK_BYTES);
+			GpuBuffer current = this.buffer.currentBuffer();
+			GpuBufferSlice[] table = null;
+			for (int i = 0; i < this.sliceBuffers.length; i++) {
+				if (this.sliceBuffers[i] == current) {
+					table = this.sliceTables[i];
+					break;
+				}
+
+				if (this.sliceBuffers[i] == null) {
+					this.sliceBuffers[i] = current;
+					table = new GpuBufferSlice[this.slots];
+					this.sliceTables[i] = table;
+					break;
+				}
+			}
+
+			if (table == null) {
+				return current.slice((long) index * this.stride, BLOCK_BYTES);
+			}
+
+			GpuBufferSlice cached = table[index];
+			if (cached == null) {
+				cached = current.slice((long) index * this.stride, BLOCK_BYTES);
+				table[index] = cached;
+			}
+
+			return cached;
+		}
+
+		private void clearSliceCache() {
+			for (int i = 0; i < this.sliceBuffers.length; i++) {
+				this.sliceBuffers[i] = null;
+				this.sliceTables[i] = null;
+			}
 		}
 
 		/** How far apart two slots stand, which is the device's answer and not a number of ours. */
@@ -1488,10 +1477,6 @@ public final class DistantDraw extends FamilyDraw {
 			}
 		}
 
-		/**
-		 * Drops what a load wrote here, and destroys nothing: see the two fields this
-		 * stands behind for why a ring is never closed on a reload.
-		 */
 		void forget() {
 			this.used = 0;
 			this.peak = 0;
@@ -1499,56 +1484,7 @@ public final class DistantDraw extends FamilyDraw {
 
 		/** Frees the ring itself, which only {@link DistantDraw#close()} may ask for. */
 		void close() {
-			if (this.buffer != null) {
-				this.buffer.close();
-				this.buffer = null;
-			}
-		}
-	}
-
-	/**
-	 * The one slot a frame the seeding pass reads its pair out of.
-	 * <p>
-	 * A ring and not one buffer, for the reason every other per frame block of this engine is one:
-	 * the backend keeps two submissions in flight, and a buffer written again while a frame that
-	 * has not finished is still reading it is two frames of camera at once. It turns where
-	 * {@link DistantDraw#rotate} turns, and it is never closed on a pack load: see {@link Corners}.
-	 */
-	private static final class Occlusion {
-
-		private MappableRingBuffer buffer;
-
-		/**
-		 * Writes this frame's pair and hands back the slice the pass binds. Never null: an
-		 * allocation that fails throws out of the ring's own constructor, and the caller's own
-		 * catch is what covers it.
-		 */
-		GpuBufferSlice write(GpuDevice device, Vector2f pair) {
-			if (this.buffer == null) {
-				this.buffer = new MappableRingBuffer(() -> SEED_LABEL,
-						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, slotBytes(device));
-			}
-
-			try (GpuBufferSlice.MappedView view = this.buffer.currentBuffer().map(false, true)) {
-				Std140Builder.intoBuffer(view.data()).putVec2(pair.x, pair.y);
-			}
-
-			return this.buffer.currentBuffer().slice(0, SEED_BLOCK_BYTES);
-		}
-
-		/** How wide one slot has to be, which is the device's answer and not a number of ours. */
-		private static int slotBytes(GpuDevice device) {
-			return Mth.roundToward(SEED_BLOCK_BYTES,
-					device.getDeviceInfo().limits().minUniformOffsetAlignment());
-		}
-
-		void rotate() {
-			if (this.buffer != null) {
-				this.buffer.rotate();
-			}
-		}
-
-		void close() {
+			clearSliceCache();
 			if (this.buffer != null) {
 				this.buffer.close();
 				this.buffer = null;

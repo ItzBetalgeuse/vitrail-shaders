@@ -1,6 +1,7 @@
 package dev.vitrail.cache;
 
 import com.mojang.blaze3d.vulkan.glsl.IntermediaryShaderModule;
+import dev.vitrail.glsl.DiskCacheStore;
 import dev.vitrail.glsl.LocalZeroes;
 import dev.vitrail.mixin.game.IntermediaryShaderModuleAccessor;
 import dev.vitrail.render.PackChain;
@@ -833,12 +834,7 @@ public final class ModuleCache {
 	 * class has to be unable to have, and not one of them announces itself any other way.
 	 */
 	private static void feed(MessageDigest digest, String text) {
-		byte[] raw = text.getBytes(StandardCharsets.UTF_8);
-		digest.update(new byte[] {
-				(byte) (raw.length >>> 24), (byte) (raw.length >>> 16),
-				(byte) (raw.length >>> 8), (byte) raw.length,
-		});
-		digest.update(raw);
+		DiskCacheStore.feedUtf8(digest, text);
 	}
 
 	/** The neighbour and then the move, which is what makes a half written file impossible. */

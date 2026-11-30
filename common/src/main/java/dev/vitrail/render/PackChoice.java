@@ -410,7 +410,8 @@ public final class PackChoice {
 			// The kept variant, and this reading is the only one in the engine entitled to it: it runs
 			// on the render thread and two of them never overlap, which is what an opening's memos
 			// require. Every other reader opens one of its own.
-			try (OpenedPack opened = OpenedPack.openKept(pack, chosen, settings.profile())) {
+			try (OpenedPack opened = OpenedPack.openKept(pack, chosen, settings.profile(),
+					session.options(), session.properties())) {
 				// The world decides the directory, and the pack decides which world that is: a folder
 				// may be named anything and mapped in dimension.properties, so the name is read from
 				// the pack rather than composed from the dimension.

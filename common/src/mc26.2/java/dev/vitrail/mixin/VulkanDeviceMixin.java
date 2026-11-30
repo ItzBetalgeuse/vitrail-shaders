@@ -2,9 +2,11 @@ package dev.vitrail.mixin;
 
 import dev.vitrail.mixin.access.RenderPipelineAccessor;
 import dev.vitrail.render.EntityMesh;
+import dev.vitrail.render.GeometryHold;
+import dev.vitrail.render.GraphicsApi;
 import dev.vitrail.render.PackChain;
 import dev.vitrail.render.StalePipelines;
-import dev.vitrail.render.GeometryHold;
+import dev.vitrail.render.VulkanPipelineCache;
 import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -136,6 +138,10 @@ public abstract class VulkanDeviceMixin implements StalePipelines {
 			held.remove();
 		}
 
+		if (!dropped.isEmpty()) {
+			GraphicsApi.notePipelineCachePurge();
+		}
+
 		return dropped;
 	}
 
@@ -222,11 +228,13 @@ public abstract class VulkanDeviceMixin implements StalePipelines {
 
 	/**
 	 * Latched at the head of {@code close}, which is the one purge nothing may survive: the device
-	 * is destroyed the moment it returns.
+	 * is destroyed the moment it returns. Also persists and destroys the shared Vulkan pipeline
+	 * cache before the logical device closes.
 	 */
 	@Inject(method = "close", at = @At("HEAD"), require = 1)
 	private void vitrail$deviceClosing(CallbackInfo callback) {
 		this.vitrail$closing = true;
+		VulkanPipelineCache.close(((VulkanDevice) (Object) this).vkDevice());
 	}
 
 	/**
@@ -257,5 +265,6 @@ public abstract class VulkanDeviceMixin implements StalePipelines {
 		// purge left standing.
 		this.pipelineCache.putAll(this.vitrail$carriedOver);
 		this.vitrail$carriedOver.clear();
+		GraphicsApi.notePipelineCachePurge();
 	}
 }

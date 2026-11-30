@@ -24,6 +24,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The two images that follow one atlas of the game: the same size, the same mip chain, and each
@@ -124,25 +125,52 @@ final class PbrAtlas implements AutoCloseable {
 
 	/**
 	 * Builds one of the two images, and does nothing at all when no sprite of the atlas has a map of
-	 * that kind. The texture is created only once the first sprite is in hand, which is what keeps
+	 * that kind. The texture is created only once at least one sprite has been decoded, which keeps
 	 * an ordinary install from paying an atlas of memory for two images of nothing.
 	 */
 	private void fill(Identifier atlas, PbrMap map, Collection<TextureAtlasSprite> sprites,
 			Map<Identifier, Resource> resources, boolean labPbr) {
+		List<Matched> matched = new ArrayList<>();
+		for (TextureAtlasSprite sprite : sprites) {
+			Identifier location = location(sprite.contents().name(), map);
+			Resource resource = resources.get(location);
+			if (resource != null) {
+				matched.add(new Matched(sprite, location, resource));
+			}
+		}
+
+		if (matched.isEmpty()) {
+			return;
+		}
+
 		int width = this.base.getWidth(0);
 		int height = this.base.getHeight(0);
 		int levels = this.base.getMipLevels();
+		int missing = map.missingArgb();
 
-		List<Sprite> found = new ArrayList<>();
+		// Allocate one composite CPU image per mip level up front, fill with the missing value,
+		// and decode/scale/reduce/blit matching sprites in parallel directly into their disjoint
+		// atlas slots. This halves peak off-heap native memory (no simultaneous per-sprite mip
+		// chains held beside the composites) and parallelises the PNG decode and mip reduction.
+		NativeImage[] composites = new NativeImage[levels];
 		try {
-			for (TextureAtlasSprite sprite : sprites) {
-				Sprite read = read(sprite, map, resources, labPbr, levels, width);
-				if (read != null) {
-					found.add(read);
-				}
+			for (int level = 0; level < levels; level++) {
+				int levelWidth = Math.max(1, width >> level);
+				int levelHeight = Math.max(1, height >> level);
+				NativeImage composite = new NativeImage(levelWidth, levelHeight, false);
+				composites[level] = composite;
+				fillImage(composite, missing);
 			}
 
-			if (found.isEmpty()) {
+			AtomicInteger decoded = new AtomicInteger();
+			matched.parallelStream().forEach(entry -> {
+				if (blitSprite(entry, map, labPbr, levels, width, composites)) {
+					decoded.incrementAndGet();
+				}
+			});
+
+			int count = decoded.get();
+			if (count == 0) {
 				return;
 			}
 
@@ -153,51 +181,46 @@ final class PbrAtlas implements AutoCloseable {
 			this.views.put(map, device.createTextureView(texture));
 
 			CommandEncoder encoder = device.createCommandEncoder();
-			// Composite every sprite into one CPU image per mip level, initialised to the missing
-			// value, and upload one full image per level rather than one writeToTexture per sprite:
-			// each writeToTexture on this backend stages a transfer and appends a full memory barrier.
-			int missing = map.missingArgb();
+			// Upload one full composite per mip level rather than one writeToTexture per sprite:
+			// each writeToTexture on this backend stages a transfer and appends a full memory
+			// barrier.
 			for (int level = 0; level < levels; level++) {
-				int levelWidth = Math.max(1, width >> level);
-				int levelHeight = Math.max(1, height >> level);
-				try (NativeImage composite = new NativeImage(levelWidth, levelHeight, false)) {
-					fillImage(composite, missing);
-					for (Sprite sprite : found) {
-						NativeImage tile = sprite.levels()[level];
-						copyInto(tile, composite, sprite.x() >> level, sprite.y() >> level);
-						tile.close();
-						sprite.levels()[level] = null;
-					}
-
-					encoder.writeToTexture(texture, composite, level, 0, 0, 0);
-				}
+				NativeImage composite = composites[level];
+				encoder.writeToTexture(texture, composite, level, 0, 0, 0);
+				composite.close();
+				composites[level] = null;
 			}
 
 			Vitrail.logger().info("The resource pack answers {} for {} of the {} sprites of {}",
-					map.sampler(), found.size(), sprites.size(), atlas);
+					map.sampler(), count, sprites.size(), atlas);
 		} finally {
-			// In a finally because these are native allocations and the loop above is where a badly
-			// drawn map throws: a sprite read and never uploaded would otherwise hold its whole mip
-			// chain off the Java heap for the rest of the session, where nothing would ever find it.
-			found.forEach(Sprite::close);
+			// In a finally because these are native allocations: an exception anywhere above must
+			// still release every composite image off the Java heap.
+			for (int level = 0; level < levels; level++) {
+				if (composites[level] != null) {
+					composites[level].close();
+					composites[level] = null;
+				}
+			}
 		}
 	}
 
 	/**
-	 * One sprite's map, read, scaled to the sprite's own size, reduced, and padded, or null where the
-	 * pack ships none for it or ships one this cannot use.
+	 * Decodes one sprite's map, crops it to its first frame, scales it to the sprite's size,
+	 * builds its mip chain, and blits each padded level directly into its disjoint slot in
+	 * {@code composites}. Every temporary {@link NativeImage} is closed before returning.
 	 *
-	 * @param levels how many mip levels the atlas carries
-	 * @param width  the atlas width, which is what turns the sprite's first texture coordinate back
-	 *               into the padding it was built from
+	 * @param levels     how many mip levels the atlas carries
+	 * @param width      the atlas width, which turns the sprite's first texture coordinate back
+	 *                   into the padding it was built from
+	 * @param composites one pre-allocated target image per mip level
+	 * @return {@code true} if the sprite was decoded and blitted, {@code false} if unreadable
 	 */
-	private static Sprite read(TextureAtlasSprite sprite, PbrMap map,
-			Map<Identifier, Resource> resources, boolean labPbr, int levels, int width) {
-		Identifier location = location(sprite.contents().name(), map);
-		Resource resource = resources.get(location);
-		if (resource == null) {
-			return null;
-		}
+	private static boolean blitSprite(Matched entry, PbrMap map, boolean labPbr, int levels,
+			int width, NativeImage[] composites) {
+		TextureAtlasSprite sprite = entry.sprite();
+		Identifier location = entry.location();
+		Resource resource = entry.resource();
 
 		NativeImage image = null;
 		FrameSize frame;
@@ -225,7 +248,7 @@ final class PbrAtlas implements AutoCloseable {
 			Vitrail.logger().warn("{} could not be read, so its sprite keeps the flat {} value",
 					location, map.sampler(), e);
 
-			return null;
+			return false;
 		}
 
 		// A frame the file cannot hold is refused here rather than at the first pixel read out of
@@ -244,52 +267,68 @@ final class PbrAtlas implements AutoCloseable {
 					image.getHeight(), map.sampler());
 			image.close();
 
-			return null;
+			return false;
 		}
 
 		int target = sprite.contents().width();
 		int targetHeight = sprite.contents().height();
 
-		NativeImage first = crop(image, frame.width(), frame.height());
-		if (first != image) {
-			image.close();
-		}
+		NativeImage first = null;
+		NativeImage sized = null;
+		NativeImage level = null;
+		try {
+			first = crop(image, frame.width(), frame.height());
+			if (first != image) {
+				image.close();
+			}
+			image = null;
 
-		NativeImage sized = scale(first, target, targetHeight);
-		if (sized != first) {
-			first.close();
-		}
+			sized = scale(first, target, targetHeight);
+			if (sized != first) {
+				first.close();
+			}
+			first = null;
 
-		// The stitcher gives every sprite a border of replicated texels, so what the atlas holds at
-		// its slot is wider than the sprite. The width of that border is not exposed anywhere, and
-		// it is not a constant either: it is 1 << mipLevel widened again by the anisotropy setting
-		// ({@code texture/Stitcher.java:33}). It comes back out of the first texture coordinate,
-		// which the sprite built as (x + padding) / atlasWidth and which is exact because an atlas
-		// is a power of two wide.
-		int padding = Math.max(0, Math.round(sprite.getU0() * width) - sprite.getX());
+			// The stitcher gives every sprite a border of replicated texels, so what the atlas holds
+			// at its slot is wider than the sprite. The width of that border is not exposed
+			// anywhere, and it is not a constant either: it is 1 << mipLevel widened again by the
+			// anisotropy setting ({@code texture/Stitcher.java:33}). It comes back out of the first
+			// texture coordinate, which the sprite built as (x + padding) / atlasWidth and which is
+			// exact because an atlas is a power of two wide.
+			int spriteX = sprite.getX();
+			int spriteY = sprite.getY();
+			int padding = Math.max(0, Math.round(sprite.getU0() * width) - spriteX);
 
-		NativeImage[] chain = new NativeImage[levels];
-		NativeImage level = sized;
-		for (int index = 0; index < levels; index++) {
-			if (index > 0) {
-				NativeImage smaller = reduce(level, map, labPbr);
-				if (level != sized) {
-					level.close();
+			level = sized;
+			for (int index = 0; index < levels; index++) {
+				if (index > 0) {
+					NativeImage smaller = reduce(level, map, labPbr);
+					if (level != sized) {
+						level.close();
+					}
+
+					level = smaller;
 				}
 
-				level = smaller;
+				blitPadded(level, padding >> index, composites[index],
+						spriteX >> index, spriteY >> index);
 			}
 
-			chain[index] = pad(level, padding >> index);
+			return true;
+		} finally {
+			if (level != null && level != sized) {
+				level.close();
+			}
+			if (sized != null) {
+				sized.close();
+			}
+			if (first != null && first != sized) {
+				first.close();
+			}
+			if (image != null) {
+				image.close();
+			}
 		}
-
-		if (level != sized) {
-			level.close();
-		}
-
-		sized.close();
-
-		return new Sprite(sprite.getX(), sprite.getY(), chain);
 	}
 
 	/**
@@ -423,8 +462,8 @@ final class PbrAtlas implements AutoCloseable {
 	}
 
 	/**
-	 * The sprite with its border of replicated edge texels, which is what the atlas really holds at
-	 * its slot.
+	 * Writes one sprite mip level directly into its atlas slot with its border of replicated edge
+	 * texels, avoiding an intermediate padded {@link NativeImage}.
 	 * <p>
 	 * The game builds the same border by drawing each sprite over the padded rectangle with its
 	 * texture coordinates clamped ({@code TextureAtlas.uploadInitialContents} through
@@ -433,36 +472,35 @@ final class PbrAtlas implements AutoCloseable {
 	 * wherever the sampler reaches past the texel it is centred on, which is any grazing angle with
 	 * anisotropic filtering on.
 	 */
-	private static NativeImage pad(NativeImage image, int padding) {
+	private static void blitPadded(NativeImage image, int padding, NativeImage into,
+			int dstX, int dstY) {
+		int srcWidth = image.getWidth();
+		int srcHeight = image.getHeight();
 		if (padding <= 0) {
-			return image.mappedCopy(pixel -> pixel);
+			int copyWidth = Math.min(srcWidth, into.getWidth() - dstX);
+			int copyHeight = Math.min(srcHeight, into.getHeight() - dstY);
+			for (int y = 0; y < copyHeight; y++) {
+				for (int x = 0; x < copyWidth; x++) {
+					into.setPixel(dstX + x, dstY + y, image.getPixel(x, y));
+				}
+			}
+
+			return;
 		}
 
-		int width = image.getWidth() + padding * 2;
-		int height = image.getHeight() + padding * 2;
-		NativeImage padded = new NativeImage(width, height, false);
-		for (int y = 0; y < height; y++) {
-			int source = Math.clamp(y - padding, 0, image.getHeight() - 1);
-			for (int x = 0; x < width; x++) {
-				padded.setPixel(x, y,
-						image.getPixel(Math.clamp(x - padding, 0, image.getWidth() - 1), source));
+		int copyWidth = Math.min(srcWidth + padding * 2, into.getWidth() - dstX);
+		int copyHeight = Math.min(srcHeight + padding * 2, into.getHeight() - dstY);
+		int maxX = srcWidth - 1;
+		int maxY = srcHeight - 1;
+		for (int y = 0; y < copyHeight; y++) {
+			int srcY = Math.clamp(y - padding, 0, maxY);
+			for (int x = 0; x < copyWidth; x++) {
+				into.setPixel(dstX + x, dstY + y,
+						image.getPixel(Math.clamp(x - padding, 0, maxX), srcY));
 			}
 		}
-
-		return padded;
 	}
 
-	/**
-	 * One sprite's map, ready to be written: the slot's own corner in the atlas, and one image per
-	 * mip level already padded to the slot.
-	 * <p>
-	 * The corner is the slot's and not the sprite's, border included, and every level of it is
-	 * reached by shifting. Two rules together make that shift exact rather than nearly right: the
-	 * stitcher rounds every slot up to a multiple of the chain's length
-	 * ({@code Stitcher.smallestFittingMinTexel}, called at {@code Stitcher.java:47-48}), and the
-	 * chain is dropped to whatever the smallest sprite dimension allows rather than breaking that
-	 * ({@code SpriteLoader.java:71-79}).
-	 */
 	private static void fillImage(NativeImage image, int argb) {
 		int width = image.getWidth();
 		int height = image.getHeight();
@@ -473,24 +511,7 @@ final class PbrAtlas implements AutoCloseable {
 		}
 	}
 
-	private static void copyInto(NativeImage from, NativeImage into, int dstX, int dstY) {
-		int width = Math.min(from.getWidth(), into.getWidth() - dstX);
-		int height = Math.min(from.getHeight(), into.getHeight() - dstY);
-		for (int y = 0; y < height; y++) {
-			for (int x = 0; x < width; x++) {
-				into.setPixel(dstX + x, dstY + y, from.getPixel(x, y));
-			}
-		}
-	}
-
-	private record Sprite(int x, int y, NativeImage[] levels) {
-
-		void close() {
-			for (NativeImage level : this.levels) {
-				if (level != null) {
-					level.close();
-				}
-			}
-		}
+	/** One atlas sprite paired with the resource pack entry that supplies its PBR map. */
+	private record Matched(TextureAtlasSprite sprite, Identifier location, Resource resource) {
 	}
 }

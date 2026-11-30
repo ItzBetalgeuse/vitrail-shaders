@@ -93,23 +93,40 @@ final class TokenStream implements Iterable<Token> {
 		}
 
 		this.functionEndFor = -1;
-		this.lineTable = null;
+		int oldSize = this.tokens.size();
+		int[] oldLines = this.lineTable;
+		int[] rebuiltLines = oldLines == null ? null : new int[oldSize + insertions.size()];
+		int endLine = oldLines == null || oldSize == 0 ? 0
+				: oldLines[oldSize - 1] + tokenBreaks(this.tokens.get(oldSize - 1));
+
 		List<Insertion> ordered = new ArrayList<>(insertions);
 		ordered.sort(Comparator.comparingInt(Insertion::at));
-		List<Token> rebuilt = new ArrayList<>(this.tokens.size() + ordered.size());
+		List<Token> rebuilt = new ArrayList<>(oldSize + ordered.size());
 		int next = 0;
-		for (int at = 0; at <= this.tokens.size(); at++) {
+		int delta = 0;
+		int write = 0;
+		for (int at = 0; at <= oldSize; at++) {
+			int baseLine = oldLines == null ? 0 : (at < oldSize ? oldLines[at] : endLine);
 			while (next < ordered.size() && ordered.get(next).at() == at) {
-				rebuilt.add(ordered.get(next).token());
+				Token inserted = ordered.get(next).token();
+				rebuilt.add(inserted);
+				if (rebuiltLines != null) {
+					rebuiltLines[write++] = baseLine + delta;
+					delta += tokenBreaks(inserted);
+				}
 				next++;
 			}
 
-			if (at < this.tokens.size()) {
+			if (at < oldSize) {
 				rebuilt.add(this.tokens.get(at));
+				if (rebuiltLines != null) {
+					rebuiltLines[write++] = oldLines[at] + delta;
+				}
 			}
 		}
 
 		this.tokens = rebuilt;
+		this.lineTable = rebuiltLines;
 	}
 
 	/**
@@ -119,8 +136,8 @@ final class TokenStream implements Iterable<Token> {
 	 * and so the one place that can make a position stale. What a later pass has to know about a
 	 * token is carried on the token for that reason, as {@link Token#macroName()} is: a position
 	 * kept across here would be read against somebody else's token, and nothing downstream can
-	 * tell. The two answers this class keeps about the list, the function end and the line table,
-	 * are thrown away here for the same reason.
+	 * tell. {@link #lineTable} is updated in lockstep when already populated so subsequent passes
+	 * do not rescan the full stream.
 	 */
 	void insertClosings(List<Closing> closings) {
 		if (closings.isEmpty()) {
@@ -128,7 +145,11 @@ final class TokenStream implements Iterable<Token> {
 		}
 
 		this.functionEndFor = -1;
-		this.lineTable = null;
+		int oldSize = this.tokens.size();
+		int[] oldLines = this.lineTable;
+		int[] rebuiltLines = oldLines == null ? null : new int[oldSize + closings.size()];
+		int endLine = oldLines == null || oldSize == 0 ? 0
+				: oldLines[oldSize - 1] + tokenBreaks(this.tokens.get(oldSize - 1));
 
 		// One walk that copies the list with the closings dropped in, rather than one shift of
 		// every later token per closing: a stage carries hundreds of thousands of tokens and a
@@ -136,9 +157,12 @@ final class TokenStream implements Iterable<Token> {
 		// one the shifts produced: closings sharing a position land latest first, because each
 		// shift pushed the one inserted before it along.
 		closings.sort(Comparator.comparingInt(Closing::at));
-		List<Token> rebuilt = new ArrayList<>(this.tokens.size() + closings.size());
+		List<Token> rebuilt = new ArrayList<>(oldSize + closings.size());
 		int next = 0;
-		for (int at = 0; at <= this.tokens.size(); at++) {
+		int delta = 0;
+		int write = 0;
+		for (int at = 0; at <= oldSize; at++) {
+			int baseLine = oldLines == null ? 0 : (at < oldSize ? oldLines[at] : endLine);
 			int first = next;
 			while (next < closings.size() && closings.get(next).at() == at) {
 				next++;
@@ -146,15 +170,24 @@ final class TokenStream implements Iterable<Token> {
 
 			for (int closing = next - 1; closing >= first; closing--) {
 				Closing one = closings.get(closing);
-				rebuilt.add(new Token(Kind.RAW, one.text(), one.directive()));
+				Token inserted = new Token(Kind.RAW, one.text(), one.directive());
+				rebuilt.add(inserted);
+				if (rebuiltLines != null) {
+					rebuiltLines[write++] = baseLine + delta;
+					delta += tokenBreaks(inserted);
+				}
 			}
 
-			if (at < this.tokens.size()) {
+			if (at < oldSize) {
 				rebuilt.add(this.tokens.get(at));
+				if (rebuiltLines != null) {
+					rebuiltLines[write++] = oldLines[at] + delta;
+				}
 			}
 		}
 
 		this.tokens = rebuilt;
+		this.lineTable = rebuiltLines;
 	}
 
 	void replace(int index, String text) {

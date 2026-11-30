@@ -1,6 +1,7 @@
 package dev.vitrail.glsl;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +33,10 @@ public final class DiskCacheStore {
 	/** Minimum age before a cache hit updates the file's mtime for LRU eviction (1 hour). */
 	public static final long TOUCH_INTERVAL_MILLIS = 3_600_000L;
 
+	/** Reusable per-thread scratch buffer for {@link #feedUtf8(MessageDigest, String)}. */
+	private static final ThreadLocal<byte[]> FEED_BUFFER =
+			ThreadLocal.withInitial(() -> new byte[4096]);
+
 	private DiskCacheStore() {
 	}
 
@@ -45,6 +50,57 @@ public final class DiskCacheStore {
 		} catch (NoSuchAlgorithmException e) {
 			throw new IllegalStateException("SHA-256 is required of every Java runtime", e);
 		}
+	}
+
+	/**
+	 * Feeds a big-endian 4-byte UTF-8 byte length followed by the UTF-8 bytes of {@code text} into
+	 * {@code digest}, streaming pure-ASCII strings through a thread-local buffer without allocating
+	 * a full-size byte array. Produces the exact same bytes as length-prefixing
+	 * {@code text.getBytes(StandardCharsets.UTF_8)}.
+	 */
+	public static void feedUtf8(MessageDigest digest, String text) {
+		int len = text.length();
+		boolean ascii = true;
+		for (int i = 0; i < len; i++) {
+			if (text.charAt(i) >= 0x80) {
+				ascii = false;
+				break;
+			}
+		}
+
+		byte[] buffer = FEED_BUFFER.get();
+		if (ascii) {
+			buffer[0] = (byte) (len >>> 24);
+			buffer[1] = (byte) (len >>> 16);
+			buffer[2] = (byte) (len >>> 8);
+			buffer[3] = (byte) len;
+			int pos = 4;
+			int i = 0;
+			while (i < len) {
+				int chunk = Math.min(len - i, buffer.length - pos);
+				for (int k = 0; k < chunk; k++) {
+					buffer[pos++] = (byte) text.charAt(i + k);
+				}
+				i += chunk;
+				if (pos == buffer.length) {
+					digest.update(buffer, 0, pos);
+					pos = 0;
+				}
+			}
+			if (pos > 0) {
+				digest.update(buffer, 0, pos);
+			}
+			return;
+		}
+
+		byte[] raw = text.getBytes(StandardCharsets.UTF_8);
+		int rawLen = raw.length;
+		buffer[0] = (byte) (rawLen >>> 24);
+		buffer[1] = (byte) (rawLen >>> 16);
+		buffer[2] = (byte) (rawLen >>> 8);
+		buffer[3] = (byte) rawLen;
+		digest.update(buffer, 0, 4);
+		digest.update(raw);
 	}
 
 	public static boolean answersForItself(byte[] raw, int length) {

@@ -25,7 +25,6 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.CommandEncoder;
@@ -355,7 +354,10 @@ public final class PackChain {
 	private boolean centerDepthRead;
 
 	private MappableRingBuffer block;
+	private final GpuBuffer[] uniformSliceBuffers = new GpuBuffer[3];
+	private final GpuBufferSlice[][] uniformSliceTables = new GpuBufferSlice[3][];
 	private GpuBuffer quad;
+	private GpuBufferSlice quadSlice;
 	private CompiledRenderPipeline head;
 	private int blockBytes;
 	private int warmed;
@@ -484,8 +486,8 @@ public final class PackChain {
 				this.load, chain.chain(), chain.targets(), chainWanted, this.targets);
 		this.families = List.of(this.sky, this.entities, this.clouds, this.weather,
 				this.particles, this.distant);
-		this.warmup = new FamilyWarmup(this.families, this.packPath, this.chosen, this.profile,
-				this.familyMaps);
+		this.warmup = new FamilyWarmup(this.families, this.packPath, opened.options(),
+				opened.properties(), opened.settings(), this.familyMaps);
 		// The passes the chain will draw, read off the plan: the pass objects themselves are only
 		// built on the render thread, after this constructor.
 		this.compute = PackCompute.load(opened, chain.place(), chain.targets().computes(), this.load,
@@ -1273,6 +1275,7 @@ public final class PackChain {
 			this.block.rotate();
 		}
 
+		FrameUniformRing.rotate();
 		this.terrain.rotate();
 		// Only families the worker has finished translating. drawable() is true once the
 		// composites and the terrain are compiled, which is earlier than leftover families
@@ -1301,6 +1304,7 @@ public final class PackChain {
 		// survive every release on purpose, so the shutdown is the one caller that really frees
 		// them.
 		DistantDraw.close();
+		FrameUniformRing.close();
 		ConstantTextures.close();
 		ShadowCompare.close();
 		GeometryStage.close();
@@ -1459,6 +1463,7 @@ public final class PackChain {
 		// it short of knowing which passes do not overlap.
 		CommandEncoder encoder = device.createCommandEncoder();
 		GpuBuffer buffer = this.block.currentBuffer();
+		GpuBufferSlice[] uniformSlices = uniformSlicesFor(buffer);
 		// The chains this walk has filled and nothing has written over since, by target and side.
 		// Emptied at the head because the range starts after geometry the plan does not see, and
 		// again wherever a write this loop cannot place lands: the seed paints targets of its own
@@ -1529,12 +1534,12 @@ public final class PackChain {
 			}
 
 			boolean drawEmpties = this.targets.hasPendingClears();
-			GpuBufferSlice uniforms = buffer.slice(pass.uniformOffset(), pass.uniformSize());
+			GpuBufferSlice uniforms = uniformSlices[at];
 			if (pass == this.last) {
-				pass.drawFinal(encoder, ready.mainView(), this.targets, depth, distant, this.quad,
+				pass.drawFinal(encoder, ready.mainView(), this.targets, depth, distant, this.quadSlice,
 						uniforms);
 			} else {
-				pass.draw(encoder, this.targets, depth, distant, this.quad, uniforms,
+				pass.draw(encoder, this.targets, depth, distant, this.quadSlice, uniforms,
 						ready.main().width, ready.main().height);
 			}
 
@@ -2170,7 +2175,7 @@ public final class PackChain {
 			// This pass may be the frame's first to attach that target, so it takes the emptying
 			// still owed, the way every attaching pass does: composed onto a debt left standing,
 			// the layer would sit on stale texels and be erased with them at the deferred flush.
-			chain.features.compose(device.createCommandEncoder(), chain.quad, view,
+			chain.features.compose(device.createCommandEncoder(), chain.quadSlice, view,
 					chain.targets.takeClear(view));
 		} catch (GpuDeviceLossException e) {
 			throw e;
@@ -2334,7 +2339,7 @@ public final class PackChain {
 		// before running its deferreds; the deferreds read it too, and nothing between here and the
 		// world's translucents writes the game's depth, so one image serves the whole rest of the
 		// frame. Outside any render pass, exactly as the copy this replaces had to be.
-		this.targets.depth().takeOpaque(device.createCommandEncoder(), device, this.quad,
+		this.targets.depth().takeOpaque(device.createCommandEncoder(), device, this.quadSlice,
 				ready.depthView(), ready.main().width, ready.main().height);
 
 		// Here and not after the deferreds, because here is Iris's beginHand: it is called at the
@@ -2360,7 +2365,7 @@ public final class PackChain {
 		// list is two allocations a frame for a player who never turns any of this on.
 		MotionVectors vectors = this.targets.motionVectors();
 		if (RenderScale.upscaling() && TemporalAccumulation.wanted()) {
-			vectors.draw(device.createCommandEncoder(), device, this.quad,
+			vectors.draw(device.createCommandEncoder(), device, this.quadSlice,
 					this.targets.depth().opaque(), ready.main().width, ready.main().height,
 					this.values.view(), this.values.world());
 		} else {
@@ -2466,7 +2471,7 @@ public final class PackChain {
 		// what Iris's live image holds then.
 		GpuTextureView distantServed = this.distant.served();
 		if (distantServed != null) {
-			this.targets.depth().takeDistantScene(device.createCommandEncoder(), device, this.quad,
+			this.targets.depth().takeDistantScene(device.createCommandEncoder(), device, this.quadSlice,
 					this.distant.blendedServed(), this.distant.worldServed(), distantServed,
 					distantServed.getWidth(0), distantServed.getHeight(0));
 		}
@@ -2477,7 +2482,7 @@ public final class PackChain {
 		// After the whole chain and before the kept targets are copied back, which is where a final
 		// would have drawn. Only on a pack that ships none; ChainPresent says what it stands in for.
 		if (this.present != null && this.present.prepare(device)) {
-			this.present.draw(device.createCommandEncoder(), this.quad, ready.mainView(),
+			this.present.draw(device.createCommandEncoder(), this.quadSlice, ready.mainView(),
 					this.targets);
 		}
 
@@ -2519,7 +2524,7 @@ public final class PackChain {
 
 		GpuTextureView preHand = this.targets.depth().preHand();
 		WorldState world = this.values.world();
-		this.targets.centerDepth().sample(device.createCommandEncoder(), device, this.quad,
+		this.targets.centerDepth().sample(device.createCommandEncoder(), device, this.quadSlice,
 				preHand != null ? preHand : this.targets.depth().opaque(),
 				world.centerDepthHalfLife(), world.frameTime());
 	}
@@ -2557,7 +2562,7 @@ public final class PackChain {
 		// nothing of the pack's standing there, through the sentinel sitting outside the range on
 		// the clear's side.
 		GpuTextureView distantServed = this.distant.served();
-		this.seed.draw(encoder, this.quad, mainView,
+		this.seed.draw(encoder, this.quadSlice, mainView,
 				covered == null ? this.targets.unwritten() : covered, depthView,
 				distantServed == null ? this.targets.unwritten() : distantServed, this.targets);
 	}
@@ -3031,16 +3036,46 @@ public final class PackChain {
 	 * or not the chain drew. {@code DistantDraw} is the third, asking from inside the far terrain's
 	 * own draw. Each asks here and gets the one buffer.
 	 */
-	GpuBuffer quad(GpuDevice device) {
+	GpuBufferSlice quad(GpuDevice device) {
 		if (this.quad == null) {
 			ByteBuffer vertices = ByteBuffer.allocateDirect(QUAD.length * Float.BYTES)
 					.order(ByteOrder.nativeOrder());
 			vertices.asFloatBuffer().put(QUAD);
 			this.quad = device.createBuffer(() -> QUAD_LABEL,
 					GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST, vertices);
+			this.quadSlice = this.quad.slice();
 		}
 
-		return this.quad;
+		return this.quadSlice;
+	}
+
+	/** Caches per-pass uniform slices for each ring buffer slot so draws allocate zero slices. */
+	private GpuBufferSlice[] uniformSlicesFor(GpuBuffer buffer) {
+		for (int i = 0; i < this.uniformSliceBuffers.length; i++) {
+			if (this.uniformSliceBuffers[i] == buffer) {
+				return this.uniformSliceTables[i];
+			}
+
+			if (this.uniformSliceBuffers[i] == null) {
+				GpuBufferSlice[] table = buildUniformSlices(buffer);
+				this.uniformSliceBuffers[i] = buffer;
+				this.uniformSliceTables[i] = table;
+				return table;
+			}
+		}
+
+		return buildUniformSlices(buffer);
+	}
+
+	private GpuBufferSlice[] buildUniformSlices(GpuBuffer buffer) {
+		int count = this.programs.size();
+		GpuBufferSlice[] table = new GpuBufferSlice[count];
+		for (int i = 0; i < count; i++) {
+			PackPass pass = this.programs.get(i);
+			table[i] = buffer.slice(pass.uniformOffset(), pass.uniformSize());
+		}
+
+		return table;
 	}
 
 	/** @return false when the targets could not be prepared, in which case nothing may be drawn */
@@ -3131,7 +3166,7 @@ public final class PackChain {
 			ByteBuffer data = view.data();
 			for (PackPass pass : this.programs) {
 				data.position(pass.uniformOffset());
-				pass.write(Std140Builder.intoBuffer(data), this.values.world());
+				pass.write(data, this.values.world());
 			}
 		}
 	}
@@ -3401,9 +3436,17 @@ public final class PackChain {
 			this.block = null;
 		}
 
+		for (int i = 0; i < this.uniformSliceBuffers.length; i++) {
+			this.uniformSliceBuffers[i] = null;
+			this.uniformSliceTables[i] = null;
+		}
+
+		FrameUniformRing.rotate();
+
 		if (this.quad != null) {
 			this.quad.close();
 			this.quad = null;
+			this.quadSlice = null;
 		}
 
 		// The one thing that cannot be handed back. A compiled pipeline lives in a cache keyed by

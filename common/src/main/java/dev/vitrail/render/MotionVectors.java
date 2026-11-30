@@ -7,9 +7,7 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.ShaderSource;
@@ -23,7 +21,6 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.resources.Identifier;
-import net.minecraft.client.renderer.MappableRingBuffer;
 
 import org.joml.Matrix4f;
 import org.joml.Vector3dc;
@@ -189,10 +186,10 @@ final class MotionVectors {
 
 	private final Matrix4f fromScreen = new Matrix4f();
 	private final Matrix4f toPreviousClip = new Matrix4f();
+	private final Std140Sink sink = new Std140Sink();
 
 	private RenderPipeline pipeline;
 	private TargetSurface vectors;
-	private MappableRingBuffer block;
 
 	/**
 	 * That the allocation failed at a size, and which one. A resize is a real second chance, the
@@ -239,7 +236,7 @@ final class MotionVectors {
 	 * @param view  the frame's matrices, already advanced, so its previous pair is the frame before
 	 * @param world the frame's values, for the camera of this frame and of the one before
 	 */
-	void draw(CommandEncoder encoder, GpuDevice device, GpuBuffer quad, GpuTextureView depth,
+	void draw(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad, GpuTextureView depth,
 			int width, int height, ViewMatrices view, WorldState world) {
 		this.drawn = false;
 		if (quad == null || depth == null || !ensure(width, height)) {
@@ -275,11 +272,11 @@ final class MotionVectors {
 				.translate((float) (now.x() - before.x()), (float) (now.y() - before.y()),
 						(float) (now.z() - before.z()));
 
-		this.block.rotate();
-		try (GpuBufferSlice.MappedView mapped = this.block.currentBuffer().map(false, true)) {
-			Std140Builder.intoBuffer(mapped.data())
-					.putMat4f(this.fromScreen)
-					.putMat4f(this.toPreviousClip)
+		GpuBufferSlice uniform = FrameUniformRing.allocate(device, BLOCK_BYTES);
+		try (GpuBufferSlice.MappedView mapped = uniform.map(false, true)) {
+			this.sink.reset(mapped.data())
+					.putMat4(this.fromScreen)
+					.putMat4(this.toPreviousClip)
 					.putVec2(width, height)
 					.putVec2(1.0F / width, 1.0F / height);
 		}
@@ -288,8 +285,8 @@ final class MotionVectors {
 				Optional.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setUniform(UNIFORM_BLOCK, this.block.currentBuffer());
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setUniform(UNIFORM_BLOCK, uniform);
+			pass.setVertexBuffer(0, quad);
 			// NEAREST, because a filtered depth between two surfaces is a position on neither of
 			// them and the vector drawn from it points at nothing.
 			GraphicsApi.bindTexture(pass, SCENE, depth,
@@ -305,11 +302,6 @@ final class MotionVectors {
 		if (this.vectors != null) {
 			this.vectors.close();
 			this.vectors = null;
-		}
-
-		if (this.block != null) {
-			this.block.close();
-			this.block = null;
 		}
 
 		this.drawn = false;
@@ -329,23 +321,6 @@ final class MotionVectors {
 
 		if (this.broken) {
 			return false;
-		}
-
-		if (this.block == null) {
-			try {
-				this.block = new MappableRingBuffer(() -> LABEL,
-						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, BLOCK_BYTES);
-			} catch (GpuDeviceLossException e) {
-				throw e;
-			} catch (RuntimeException e) {
-				this.broken = true;
-				this.brokenWidth = width;
-				this.brokenHeight = height;
-				Vitrail.logger().error("Vitrail could not allocate the uniform buffer the motion "
-						+ "vector pass writes its two matrices into, so nothing reprojects", e);
-
-				return false;
-			}
 		}
 
 		if (this.vectors != null && this.vectors.width() == width

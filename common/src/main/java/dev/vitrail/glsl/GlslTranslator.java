@@ -401,7 +401,7 @@ public final class GlslTranslator {
 	 * binds four formats between its passes and the text binds four between its pipelines, and a
 	 * stage has to declare the one it is drawn with, exactly, or the locations shift.
 	 */
-	private final List<String> bound;
+	private List<String> bound;
 
 	/** The program the pass wants, which decides what the engine supplies it undeclared. */
 	private final String program;
@@ -847,6 +847,19 @@ public final class GlslTranslator {
 				+ " custom-views-v1:" + CustomImages.key();
 	}
 
+	/** Presence bitmask recorded during {@link #collectMacroNames} to skip rare passes in O(1). */
+	private static final int FLAG_BUFFER = 1 << 0;
+	private static final int FLAG_PER_VERTEX = 1 << 1;
+	private static final int FLAG_FRACT = 1 << 2;
+	private static final int FLAG_PRECISION = 1 << 3;
+	private static final int FLAG_CONST = 1 << 4;
+	private static final int FLAG_FRAG_OUT = 1 << 5;
+	private static final int FLAG_CENTER_DEPTH = 1 << 6;
+	private static final int FLAG_STRUCT = 1 << 7;
+	private static final int FLAG_VERSION_OR_EXT = 1 << 8;
+
+	private int tokenFlags;
+
 	private void rewrite() {
 		collectMacroNames();
 		collectDeclarations();
@@ -857,12 +870,18 @@ public final class GlslTranslator {
 		// After it, and for the same reason: the road has been settled by then, so a compared
 		// parameter is collected here like any other sampler, under whichever spelling it kept.
 		collectSamplerParameters();
-		collectStorageBlocks();
+		if ((this.tokenFlags & FLAG_BUFFER) != 0) {
+			collectStorageBlocks();
+		}
 		collectDrawBuffers();
 		synthesizeAttributes();
-		dropVersionAndExtensions();
+		if ((this.tokenFlags & FLAG_VERSION_OR_EXT) != 0) {
+			dropVersionAndExtensions();
+		}
 		settleRedefinedMacros();
-		dropRedeclaredVertexBlock();
+		if ((this.tokenFlags & FLAG_PER_VERTEX) != 0) {
+			dropRedeclaredVertexBlock();
+		}
 		flattenInterfaceBlocks();
 		hideAbsentExtensionMacros();
 		rewriteIdentifiers();
@@ -870,23 +889,33 @@ public final class GlslTranslator {
 		// and that is one of the two names the site is recognised under, the other being the plain
 		// sin that reduceTrig off leaves standing. Taking it earlier would leave the sine standing
 		// and the helper below would wrap a call this pass was about to erase.
-		rewriteGoldbergHash();
+		if ((this.tokenFlags & FLAG_FRACT) != 0) {
+			rewriteGoldbergHash();
+		}
 		// After the identifiers and before the depth, and both halves of that matter: the legacy
 		// spellings have to have become texture() before a lookup can be recognised, and what comes
 		// out of here is a call under a name of ours that the depth pass will not look at twice.
 		this.volumes.flatten();
 		convertDepth();
-		dropPrecision();
+		if ((this.tokenFlags & FLAG_PRECISION) != 0) {
+			dropPrecision();
+		}
 		// After precision, so a leftover highp does not sit between const and the type this pass
 		// matches on, and before outputs are rewritten, which do not use const.
-		demoteNonConstantInitialisers();
-		rewriteFragmentOutputs();
+		if ((this.tokenFlags & FLAG_CONST) != 0) {
+			demoteNonConstantInitialisers();
+		}
+		if ((this.tokenFlags & FLAG_FRAG_OUT) != 0) {
+			rewriteFragmentOutputs();
+		}
 		liftFragmentOutputs();
 		// Before the lifting and after the depth, and both halves matter: the declarator it takes out
 		// has to be gone before the lifting reads the statement, or the name would be carried into the
 		// block after all, and the lookup it writes is text of ours that the depth conversion must not
 		// have had a chance to wrap.
-		moveCenterDepth();
+		if ((this.tokenFlags & FLAG_CENTER_DEPTH) != 0) {
+			moveCenterDepth();
+		}
 		liftUniforms();
 		nameCustomImageViews();
 		// After the lifting, which is where the samplers of the file are recorded by name and type,
@@ -910,14 +939,13 @@ public final class GlslTranslator {
 		// After wrapMain, because the wrapper is where the columns are copied and reconstructed, and
 		// before collectVaryings, because a matrix left as one out is one SPIR-V variable occupying
 		// three locations and createFromSpirv then numbers the next name onto the second column.
-		this.splits.split();
+		this.splits.split((this.tokenFlags & FLAG_STRUCT) != 0);
 		wrapMainForSplits();
 		// Last, and it has to be: rewriteIdentifiers is where varying becomes in or out, and
 		// dropUnprovidedInputs blanks the ranges recorded here, so nothing may move between the two.
 		collectVaryings();
 
-		this.used = usedNames();
-		this.declaredAfter = declaredUnderAType();
+		collectUsedAndDeclared();
 		// Once per unit and only here, after the goldberg rewrite has taken its own sites back off.
 		// The families translate on a worker while the chain is already read, so a counter each of
 		// them walked up and down itself would be read mid-flight; one addition at the end of a
@@ -1150,6 +1178,14 @@ public final class GlslTranslator {
 			}
 		}
 
+		/**
+		 * Replaces the bound vertex elements before {@link #render}. Safe because {@code bound} is
+		 * never read during {@code prepare()} and only consumed when constructing {@link Emitter}.
+		 */
+		void rebind(List<String> boundElements) {
+			this.translator.bound = List.copyOf(boundElements);
+		}
+
 		public TranslatedUnit render(List<TranslatedUnit.Uniform> block,
 				List<TranslatedUnit.Uniform> samplers, Set<String> varyings) {
 			return render(block, samplers, varyings, Set.of());
@@ -1301,9 +1337,37 @@ public final class GlslTranslator {
 	 */
 	private void collectMacroNames() {
 		int[] lines = this.tokens.lineNumbers();
-		for (int index = 0; index < this.tokens.size(); index++) {
+		int flags = 0;
+		int size = this.tokens.size();
+		for (int index = 0; index < size; index++) {
 			Token token = this.tokens.get(index);
-			if (token.kind() != Kind.HASH || !LegacyGlsl.NAMING_DIRECTIVES.contains(token.directive())) {
+			Kind kind = token.kind();
+			if (kind == Kind.IDENTIFIER) {
+				switch (token.text()) {
+					case "buffer" -> flags |= FLAG_BUFFER;
+					case "gl_PerVertex" -> flags |= FLAG_PER_VERTEX;
+					case "fract" -> flags |= FLAG_FRACT;
+					case "precision", "highp", "mediump", "lowp" -> flags |= FLAG_PRECISION;
+					case "const" -> flags |= FLAG_CONST;
+					case "gl_FragColor", "gl_FragData" -> flags |= FLAG_FRAG_OUT;
+					case CENTER_DEPTH -> flags |= FLAG_CENTER_DEPTH;
+					case "struct" -> flags |= FLAG_STRUCT;
+					default -> {
+					}
+				}
+				continue;
+			}
+
+			if (kind != Kind.HASH) {
+				continue;
+			}
+
+			String directive = token.directive();
+			if ("version".equals(directive) || "extension".equals(directive)) {
+				flags |= FLAG_VERSION_OR_EXT;
+			}
+
+			if (!LegacyGlsl.NAMING_DIRECTIVES.contains(directive)) {
 				continue;
 			}
 
@@ -1313,7 +1377,7 @@ public final class GlslTranslator {
 			}
 
 			this.tokens.naming(name);
-			if (token.directive().equals("define")) {
+			if ("define".equals(directive)) {
 				markMacroParameters(name);
 				String macro = this.tokens.get(name).text();
 				this.packMacros.add(macro);
@@ -1328,6 +1392,8 @@ public final class GlslTranslator {
 				}
 			}
 		}
+
+		this.tokenFlags = flags;
 	}
 
 	/**
@@ -2383,6 +2449,11 @@ public final class GlslTranslator {
 	private void rewriteIdentifiers() {
 		List<Closing> closings = new ArrayList<>();
 		int[] lines = this.tokens.lineNumbers();
+		boolean bindsGameTransforms = LegacyGlsl.bindsGameTransforms(this.program);
+		boolean readsDrawModelView = LegacyGlsl.readsDrawModelView(this.program);
+		boolean distantInputs = this.inputs == VertexInputs.DISTANT;
+		boolean vertexStage = this.stage == ProgramStage.VERTEX;
+		boolean molten = VendorExtensions.moltenVk();
 
 		for (int index = 0; index < this.tokens.size(); index++) {
 			Token token = this.tokens.get(index);
@@ -2409,23 +2480,22 @@ public final class GlslTranslator {
 				continue;
 			}
 
-			if (name.equals("gl_TextureMatrix") && LegacyGlsl.bindsGameTransforms(this.program)
-					&& rewriteGameTextureMatrix(index)) {
-				continue;
+			if (name.equals("gl_TextureMatrix")) {
+				if (bindsGameTransforms && rewriteGameTextureMatrix(index)) {
+					continue;
+				}
+				if (distantInputs && rewriteDistantTextureMatrix(index)) {
+					continue;
+				}
 			}
 
-			if (name.equals("gl_TextureMatrix") && this.inputs == VertexInputs.DISTANT
-					&& rewriteDistantTextureMatrix(index)) {
-				continue;
-			}
-
-			if (LegacyGlsl.readsDrawModelView(this.program) && rewriteGameModelView(index, name)) {
+			if (readsDrawModelView && rewriteGameModelView(index, name)) {
 				continue;
 			}
 
 			// Before the table, which carries no entry for it: the name is not a member of the block
 			// and not a varying either, and what it becomes is a global the header declares.
-			if (name.equals("gl_FrontColor") && this.stage == ProgramStage.VERTEX) {
+			if (vertexStage && name.equals("gl_FrontColor")) {
 				this.tokens.replace(index, FRONT_COLOUR);
 				continue;
 			}
@@ -2532,35 +2602,24 @@ public final class GlslTranslator {
 			// The same two exclusions, and on MoltenVK alone: PackBuiltins says what Metal does with
 			// these calls. Above the directive guard like the sine, a call in a #define body being
 			// code the preprocessor pastes into the program.
-			String packed = PackBuiltins.helper(name);
-			if (packed != null && VendorExtensions.moltenVk() && this.tokens.callOpener(index) >= 0
-					&& !this.declaredNames.contains(name)) {
-				this.tokens.replace(index, packed);
-				this.packBuiltinCalls.add(name);
-				continue;
-			}
-
-			// Above the guard below, and it is the one rewrite that belongs there. The body of a
-			// #define is code: it is substituted into the program, so a reserved name inside it has
-			// to be renamed with the declaration or the two part company. Pegasus builds its whole
-			// albedo read out of macros, {@code #define ALBEDO_TEXTURE_CALL_PREFIX textureGrad(texture, }
-			// among fourteen of them, and its own {@code uniform sampler2D texture} was renamed
-			// while those bodies were not: every terrain, water, entity and particle pass of the
-			// pack was refused on an undeclared {@code texture}, 760 times in one load.
-			//
-			// {@code define} alone, and never the conditionals. A name in {@code #ifdef} or
-			// {@code #if defined} is a question about a macro rather than code, and renaming it
-			// would ask about a name nobody defines. The macro's OWN name is already out, being a
-			// naming directive's first identifier.
-			String named = LegacyGlsl.RESERVED_NAMES.get(name);
-			if (named != null && "define".equals(directive)
-					&& !this.macroParameterTokens.contains(index)
-					&& this.tokens.callOpener(index) < 0) {
-				this.tokens.replace(index, named);
-				continue;
+			if (molten) {
+				String packed = PackBuiltins.helper(name);
+				if (packed != null && this.tokens.callOpener(index) >= 0
+						&& !this.declaredNames.contains(name)) {
+					this.tokens.replace(index, packed);
+					this.packBuiltinCalls.add(name);
+					continue;
+				}
 			}
 
 			if (directive != null) {
+				if ("define".equals(directive)) {
+					String named = LegacyGlsl.RESERVED_NAMES.get(name);
+					if (named != null && !this.macroParameterTokens.contains(index)
+							&& this.tokens.callOpener(index) < 0) {
+						this.tokens.replace(index, named);
+					}
+				}
 				continue;
 			}
 
@@ -2569,7 +2628,7 @@ public final class GlslTranslator {
 				// which, so this guesses in. Every other stage is unambiguous, and the keyword
 				// belongs to a GLSL older than the one that has a geometry stage at all, so a
 				// pack that writes both is writing something no compiler accepted either.
-				this.tokens.replace(index, this.stage == ProgramStage.VERTEX ? "out" : "in");
+				this.tokens.replace(index, vertexStage ? "out" : "in");
 				continue;
 			}
 
@@ -3563,13 +3622,26 @@ public final class GlslTranslator {
 	 *                    is the type followed by the name
 	 */
 	private static boolean levelled(String declaration) {
-		for (String word : declaration.split(" ", -1)) {
-			String shape = SamplerTypes.shapeOf(word);
-			if (shape != null) {
-				return !shape.contains("Rect") && !shape.contains("Buffer") && !shape.contains("MS")
-						&& (!shape.endsWith(SHADOW_SHAPE)
-								|| LEVELLED_SHADOW_SHAPES.contains(shape));
+		int len = declaration.length();
+		int start = 0;
+		while (start <= len) {
+			int space = declaration.indexOf(' ', start);
+			int end = space < 0 ? len : space;
+			if (end > start) {
+				String word = declaration.substring(start, end);
+				String shape = SamplerTypes.shapeOf(word);
+				if (shape != null) {
+					return !shape.contains("Rect") && !shape.contains("Buffer")
+							&& !shape.contains("MS")
+							&& (!shape.endsWith(SHADOW_SHAPE)
+									|| LEVELLED_SHADOW_SHAPES.contains(shape));
+				}
 			}
+
+			if (space < 0) {
+				break;
+			}
+			start = space + 1;
 		}
 
 		return false;
@@ -4664,8 +4736,7 @@ public final class GlslTranslator {
 		}
 
 		if (dropped) {
-			this.used = usedNames();
-			this.declaredAfter = declaredUnderAType();
+			collectUsedAndDeclared();
 		}
 	}
 
@@ -5868,27 +5939,34 @@ public final class GlslTranslator {
 	}
 
 	/**
-	 * Names declared under a built-in type once the uniforms have been lifted out of the text. The
-	 * outputs moved into the header count too: the body no longer shows them, and a shared block
-	 * that carried the same name would end up declaring it twice.
+	 * Single-pass collection of both {@link #used} (every identifier mentioned in the translated
+	 * body) and {@link #declaredAfter} (names declared under a built-in type once uniforms and
+	 * outputs have been lifted).
 	 */
-	private Set<String> declaredUnderAType() {
-		Set<String> names = new HashSet<>();
-		this.packOutputs.values().forEach(output -> names.add(output.name()));
+	private void collectUsedAndDeclared() {
+		Set<String> used = new HashSet<>(this.injectedNames);
+		Set<String> declared = new HashSet<>();
+		this.packOutputs.values().forEach(output -> declared.add(output.name()));
 
-		for (int index = 0; index < this.tokens.size(); index++) {
+		int size = this.tokens.size();
+		for (int index = 0; index < size; index++) {
 			Token token = this.tokens.get(index);
-			if (token.kind() != Kind.IDENTIFIER || token.directive() != null) {
+			if (token.kind() != Kind.IDENTIFIER) {
 				continue;
 			}
 
-			int before = this.tokens.significantBefore(index);
-			if (before >= 0 && LegacyGlsl.TYPE_NAMES.contains(this.tokens.get(before).text())) {
-				names.add(token.text());
+			String text = token.text();
+			used.add(text);
+			if (token.directive() == null) {
+				int before = this.tokens.significantBefore(index);
+				if (before >= 0 && LegacyGlsl.TYPE_NAMES.contains(this.tokens.get(before).text())) {
+					declared.add(text);
+				}
 			}
 		}
 
-		return names;
+		this.used = used;
+		this.declaredAfter = declared;
 	}
 
 	/**
@@ -5932,21 +6010,6 @@ public final class GlslTranslator {
 		}
 
 		return sampled;
-	}
-
-	/**
-	 * Every name the translated body mentions. Taken from the tokens rather than the text, so a
-	 * name that only appears inside a comment does not have a uniform declared for it.
-	 */
-	private Set<String> usedNames() {
-		Set<String> names = new HashSet<>(this.injectedNames);
-		for (Token token : this.tokens) {
-			if (token.kind() == Kind.IDENTIFIER) {
-				names.add(token.text());
-			}
-		}
-
-		return names;
 	}
 
 	private TranslatedUnit.Notes notes() {

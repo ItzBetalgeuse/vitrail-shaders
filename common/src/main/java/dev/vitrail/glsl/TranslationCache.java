@@ -553,7 +553,7 @@ public final class TranslationCache {
 	 * therefore what has to be checked before anything unpacks it.
 	 */
 	private static byte[] deflate(byte[] blob) throws IOException {
-		ByteArrayOutputStream packed = new ByteArrayOutputStream();
+		ByteArrayOutputStream packed = new ByteArrayOutputStream(Math.max(4096, blob.length / 4));
 		Deflater deflater = new Deflater(Deflater.BEST_SPEED);
 		try (DeflaterOutputStream out = new DeflaterOutputStream(packed, deflater)) {
 			out.write(blob);
@@ -565,7 +565,8 @@ public final class TranslationCache {
 	}
 
 	private static byte[] inflate(byte[] raw, int length) throws IOException {
-		ByteArrayOutputStream blob = new ByteArrayOutputStream();
+		int estimate = Math.max(8192, (int) Math.min((long) length * 6L, 4L * 1024L * 1024L));
+		ByteArrayOutputStream blob = new ByteArrayOutputStream(estimate);
 		Inflater inflater = new Inflater();
 		try (InflaterOutputStream out = new InflaterOutputStream(blob, inflater)) {
 			out.write(raw, 0, length);
@@ -577,9 +578,7 @@ public final class TranslationCache {
 	}
 
 	private static void feed(MessageDigest digest, String text) {
-		byte[] raw = text.getBytes(StandardCharsets.UTF_8);
-		digest.update(intBytes(raw.length));
-		digest.update(raw);
+		DiskCacheStore.feedUtf8(digest, text);
 	}
 
 	/**

@@ -116,11 +116,126 @@ final class VaryingSplit {
 		FileScope read(int keyword, Set<String> types);
 	}
 
-	/** Every varying that has to be taken apart, in the order the numbering needs them split. */
-	void split() {
-		splitMatrixVaryings();
-		splitStructVaryings();
-		splitArrayVaryings();
+	/** Every varying that has to be taken apart, fused into a single token-stream walk. */
+	void split(boolean hasStruct) {
+		if (this.stage == ProgramStage.COMPUTE) {
+			return;
+		}
+
+		Map<String, List<StructMember>> definitions = hasStruct ? structDefinitions() : Map.of();
+		boolean arraysWanted = this.stage == ProgramStage.VERTEX
+				|| this.stage == ProgramStage.FRAGMENT;
+		String arrayStorage = this.stage == ProgramStage.VERTEX ? "out" : "in";
+
+		int[] lines = this.tokens.lineNumbers();
+		int size = this.tokens.size();
+		for (int index = 0; index < size; index++) {
+			Token token = this.tokens.get(index);
+			if (token.directive() != null || !this.unit.isLive(lines[index])) {
+				continue;
+			}
+
+			String storage = GlslTranslator.storageWord(token, this.macroAliases);
+			if (storage == null) {
+				continue;
+			}
+
+			boolean input = storage.equals("in");
+			if (input && this.stage == ProgramStage.VERTEX) {
+				continue;
+			}
+
+			// Try built-in type declarations once: covers both matrix varyings and array varyings.
+			FileScope declared = this.declarations.read(index, LegacyGlsl.TYPE_NAMES);
+			if (declared != null) {
+				MatrixColumns layout = matrixColumns(declared.type());
+				if (layout != null) {
+					boolean anyArray = false;
+					for (String name : declared.names()) {
+						if (declared.declarators().getOrDefault(name, "").contains("[")) {
+							anyArray = true;
+							break;
+						}
+					}
+
+					if (!anyArray) {
+						this.tokens.blankRange(declared.start(), declared.end());
+						for (String name : declared.names()) {
+							this.matrices.add(new SplitMatrix(name, declared.type(),
+									layout.columnType(), layout.columns(), declared.qualifier(),
+									input));
+						}
+						continue;
+					}
+				}
+
+				if (arraysWanted && arrayStorage.equals(storage)
+						&& STRUCT_MEMBER_TYPES.contains(declared.type())) {
+					List<SplitArray> found = new ArrayList<>();
+					for (String name : declared.names()) {
+						String prefix = declared.type() + " " + name;
+						String declarator = declared.declarators().getOrDefault(name, "");
+						Matcher match = declarator.startsWith(prefix)
+								? ARRAY_SUFFIX.matcher(declarator.substring(prefix.length()))
+								: null;
+						if (match == null || !match.matches()) {
+							found.clear();
+							break;
+						}
+
+						found.add(new SplitArray(name, declared.type(),
+								Integer.parseInt(match.group(1)), declared.qualifier(), input));
+					}
+
+					if (!found.isEmpty()) {
+						this.tokens.blankRange(declared.start(), declared.end());
+						this.arrays.addAll(found);
+					}
+				}
+
+				continue;
+			}
+
+			if (!definitions.isEmpty()) {
+				FileScope structDecl = this.declarations.read(index, definitions.keySet());
+				if (structDecl == null) {
+					continue;
+				}
+
+				boolean anyArray = false;
+				for (String name : structDecl.names()) {
+					if (structDecl.declarators().getOrDefault(name, "").contains("[")) {
+						anyArray = true;
+						break;
+					}
+				}
+
+				if (anyArray) {
+					continue;
+				}
+
+				List<StructMember> members = definitions.get(structDecl.type());
+				this.tokens.blankRange(structDecl.start(), structDecl.end());
+				for (String name : structDecl.names()) {
+					this.structs.add(new SplitStruct(name, structDecl.type(), members,
+							structDecl.qualifier(), input));
+				}
+			}
+		}
+
+		if (!this.structs.isEmpty()) {
+			Set<String> moved = new HashSet<>();
+			for (SplitStruct split : this.structs) {
+				if (!moved.add(split.structType())) {
+					continue;
+				}
+
+				int[] definition = definitionRange(split.structType());
+				if (definition != null) {
+					this.tokens.blankRange(definition[0], definition[1]);
+				}
+			}
+		}
 	}
 
 	/** Whether anything was split at all, and so whether the header owes a wrapper. */
@@ -259,68 +374,6 @@ final class VaryingSplit {
 			String qualifier, boolean input) {
 	}
 
-	/**
-	 * Turns each file-scope matrix {@code in} / {@code out} into one vector per column.
-	 * <p>
-	 * {@code IntermediaryShaderModule.createFromSpirv} numbers locations by the rank of each
-	 * reflected variable, {@code 0..n-1} with no stride. A GLSL {@code mat3} is one variable and
-	 * occupies three consecutive locations, so the next varying is numbered onto the second
-	 * column and the rotation the pack stored is no longer orthonormal. AstraLex's night planet
-	 * is the image of that: a billboard {@code xy / z} through a walked-on {@code mat3}.
-	 * <p>
-	 * OpenGL links by name and never asks. The workaround here is to take the declaration out of
-	 * the body and emit the matrix as a local in the header, beside one vector per column: the pack
-	 * body still writes and reads the original name, and the wrapper copies the columns. Arrays
-	 * of matrices are left alone; no pack of the corpus writes one, and AstraLex's four matrices
-	 * are not arrays.
-	 */
-	private void splitMatrixVaryings() {
-		if (this.stage == ProgramStage.COMPUTE) {
-			return;
-		}
-
-		int[] lines = this.tokens.lineNumbers();
-		for (int index = 0; index < this.tokens.size(); index++) {
-			Token token = this.tokens.get(index);
-			if (token.directive() != null || !this.unit.isLive(lines[index])) {
-				continue;
-			}
-
-			String storage = GlslTranslator.storageWord(token, this.macroAliases);
-			if (storage == null) {
-				continue;
-			}
-
-			boolean input = storage.equals("in");
-			if (input && this.stage == ProgramStage.VERTEX) {
-				continue;
-			}
-
-			FileScope declared = this.declarations.read(index, LegacyGlsl.TYPE_NAMES);
-			if (declared == null) {
-				continue;
-			}
-
-			MatrixColumns layout = matrixColumns(declared.type());
-			if (layout == null) {
-				continue;
-			}
-
-			boolean anyArray = declared.names().stream().anyMatch(name ->
-					declared.declarators().getOrDefault(name, "").contains("["));
-			if (anyArray) {
-				continue;
-			}
-
-			this.tokens.blankRange(declared.start(), declared.end());
-
-			for (String name : declared.names()) {
-				this.matrices.add(new SplitMatrix(name, declared.type(), layout.columnType(),
-						layout.columns(), declared.qualifier(), input));
-			}
-		}
-	}
-
 	/** Column count and vector type of a GLSL matrix, or null when the type is not a matrix. */
 	record MatrixColumns(String columnType, int columns) {
 	}
@@ -379,86 +432,6 @@ final class VaryingSplit {
 	 */
 	record SplitStruct(String name, String structType, List<StructMember> members,
 			String qualifier, boolean input) {
-	}
-
-	/**
-	 * Turns each file-scope struct {@code in} / {@code out} into one varying per member, for the
-	 * reason {@link #splitMatrixVaryings} turns a matrix into its columns: a struct is one
-	 * reflected variable occupying as many locations as it has members, and the rank the game
-	 * numbers it by is one. Photon's {@code flat in OverworldFogParameters fog_params}, three
-	 * {@code vec3} of fog coefficients, reached its water fragment stage wrong under that
-	 * numbering, and the fog its reflections computed with them painted every distant lake red;
-	 * handed over as three varyings, the same program draws the lake as the reference does.
-	 * <p>
-	 * The definition is read off the unit itself, since the type is the pack's own. Only a struct
-	 * whose members are all scalars or vectors is split: a member that is a matrix, an array or a
-	 * struct of its own would need the same treatment one level down, and no pack of the corpus
-	 * writes one. Arrays of structs are left alone as arrays of matrices are.
-	 */
-	private void splitStructVaryings() {
-		if (this.stage == ProgramStage.COMPUTE) {
-			return;
-		}
-
-		Map<String, List<StructMember>> definitions = structDefinitions();
-		if (definitions.isEmpty()) {
-			return;
-		}
-
-		int[] lines = this.tokens.lineNumbers();
-		for (int index = 0; index < this.tokens.size(); index++) {
-			Token token = this.tokens.get(index);
-			if (token.directive() != null || !this.unit.isLive(lines[index])) {
-				continue;
-			}
-
-			String storage = GlslTranslator.storageWord(token, this.macroAliases);
-			if (storage == null) {
-				continue;
-			}
-
-			boolean input = storage.equals("in");
-			if (input && this.stage == ProgramStage.VERTEX) {
-				continue;
-			}
-
-			// Read against the struct types the unit defines: the plain reader only knows the
-			// language's own types, which is why a struct varying was never a declaration to it.
-			FileScope declared = this.declarations.read(index, definitions.keySet());
-			if (declared == null) {
-				continue;
-			}
-
-			List<StructMember> members = definitions.get(declared.type());
-
-			boolean anyArray = declared.names().stream().anyMatch(name ->
-					declared.declarators().getOrDefault(name, "").contains("["));
-			if (anyArray) {
-				continue;
-			}
-
-			this.tokens.blankRange(declared.start(), declared.end());
-
-			for (String name : declared.names()) {
-				this.structs.add(new SplitStruct(name, declared.type(), members,
-						declared.qualifier(), input));
-			}
-		}
-
-		// The definition moves to the header with the global that carries the pack's name: the
-		// wrapper that rebuilds the struct stands in the header, above the body, and the type has
-		// to exist there. The body's own definition goes blank so the type is not defined twice.
-		Set<String> moved = new HashSet<>();
-		for (SplitStruct split : this.structs) {
-			if (!moved.add(split.structType())) {
-				continue;
-			}
-
-			int[] definition = definitionRange(split.structType());
-			if (definition != null) {
-				this.tokens.blankRange(definition[0], definition[1]);
-			}
-		}
 	}
 
 	/**
@@ -581,67 +554,6 @@ final class VaryingSplit {
 	 * @param input true when this stage reads the array ({@code in}), false when it writes it
 	 */
 	record SplitArray(String name, String type, int size, String qualifier, boolean input) {
-	}
-
-	/**
-	 * Turns each file-scope array {@code in} / {@code out} of scalars or vectors into one varying
-	 * per element, for the reason the matrices and the structs are split: an array is one
-	 * reflected variable over as many locations as it has elements, and one rank. Photon's
-	 * {@code flat in vec3 sky_sh[9]} carries its sky harmonics into the deferred shading, and the
-	 * two varyings after it were numbered onto its elements.
-	 * <p>
-	 * Only a single dimension sized by a number the pack wrote out is split: a size written as a
-	 * name, a macro the unit still carries or a constant expression, is left alone with the
-	 * declaration. A statement declaring an array beside a plain name is left alone too, so that
-	 * the two are not pulled apart.
-	 * <p>
-	 * Only what the vertex stage writes and the fragment stage reads: a geometry or tessellation
-	 * stage declares its per-vertex inputs as arrays that are no varying arrays, and a fragment
-	 * stage's output array is a set of colour outputs, which the header numbers on its own.
-	 */
-	private void splitArrayVaryings() {
-		boolean output = this.stage == ProgramStage.VERTEX;
-		if (!output && this.stage != ProgramStage.FRAGMENT) {
-			return;
-		}
-
-		String wanted = output ? "out" : "in";
-		int[] lines = this.tokens.lineNumbers();
-		for (int index = 0; index < this.tokens.size(); index++) {
-			Token token = this.tokens.get(index);
-			if (token.directive() != null || !this.unit.isLive(lines[index])
-					|| !wanted.equals(GlslTranslator.storageWord(token, this.macroAliases))) {
-				continue;
-			}
-
-			FileScope declared = this.declarations.read(index, LegacyGlsl.TYPE_NAMES);
-			if (declared == null || !STRUCT_MEMBER_TYPES.contains(declared.type())) {
-				continue;
-			}
-
-			List<SplitArray> found = new ArrayList<>();
-			for (String name : declared.names()) {
-				String prefix = declared.type() + " " + name;
-				String declarator = declared.declarators().getOrDefault(name, "");
-				Matcher size = declarator.startsWith(prefix)
-						? ARRAY_SUFFIX.matcher(declarator.substring(prefix.length()))
-						: null;
-				if (size == null || !size.matches()) {
-					found.clear();
-					break;
-				}
-
-				found.add(new SplitArray(name, declared.type(), Integer.parseInt(size.group(1)),
-						declared.qualifier(), !output));
-			}
-
-			if (found.isEmpty()) {
-				continue;
-			}
-
-			this.tokens.blankRange(declared.start(), declared.end());
-			this.arrays.addAll(found);
-		}
 	}
 
 	static String arrayElementName(String array, int element) {

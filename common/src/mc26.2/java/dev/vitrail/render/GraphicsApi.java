@@ -24,6 +24,7 @@ import org.jspecify.annotations.Nullable;
 import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalDouble;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 
 /**
@@ -36,6 +37,9 @@ import java.util.function.BiFunction;
  * its javadoc says what and why.
  */
 public final class GraphicsApi {
+
+	/** Incremented whenever the device pipeline cache is purged so callers can skip lookups. */
+	private static final AtomicInteger PIPELINE_CACHE_EPOCH = new AtomicInteger();
 
 	private GraphicsApi() {
 	}
@@ -69,6 +73,16 @@ public final class GraphicsApi {
 	/** Whether a compiled pipeline can be drawn with. */
 	public static boolean valid(@Nullable CompiledRenderPipeline compiled) {
 		return compiled != null && compiled.isValid();
+	}
+
+	/** Monotonic counter advanced whenever the device pipeline cache is purged. */
+	public static int pipelineCacheEpoch() {
+		return PIPELINE_CACHE_EPOCH.get();
+	}
+
+	/** Advances {@link #pipelineCacheEpoch()} after a device pipeline cache purge. */
+	public static void notePipelineCachePurge() {
+		PIPELINE_CACHE_EPOCH.incrementAndGet();
 	}
 
 	/**

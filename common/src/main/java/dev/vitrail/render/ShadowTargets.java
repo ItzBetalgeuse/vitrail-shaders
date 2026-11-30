@@ -7,8 +7,6 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.systems.CommandEncoder;
-import com.mojang.blaze3d.systems.RenderPass;
-import com.mojang.blaze3d.systems.RenderPassDescriptor;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuTexture;
@@ -106,14 +104,6 @@ final class ShadowTargets {
 	 * flag stops at two of these eight slots.
 	 */
 	static final int MAX_COLOURS = PackDirectives.MAX_SHADOW_COLOURS;
-
-	/**
-	 * Its own, and not the one {@link ColorTargets} empties under: the census groups a frame's passes
-	 * by label, so the two sharing a name made one flush of each read as two of the colour kind.
-	 * It still begins with {@code Vitrail}, which is what {@code VulkanCommandEncoderMixin} reads
-	 * to give our own passes the narrower barrier.
-	 */
-	private static final String CLEAR_LABEL = "Vitrail pending shadow clears";
 
 	private final int resolution;
 	private final List<PackDirectives.ShadowColour> asked;
@@ -498,7 +488,7 @@ final class ShadowTargets {
 			return;
 		}
 
-		List<GpuTextureView> colours = new ArrayList<>(this.live.size());
+		List<GpuTexture> colours = new ArrayList<>(this.live.size());
 		List<Vector4fc> colourValues = new ArrayList<>(this.live.size());
 		if (this.pendingColourCount > 0) {
 			for (int index : this.live) {
@@ -506,12 +496,13 @@ final class ShadowTargets {
 					continue;
 				}
 
-				GpuTextureView view = colour(index);
-				if (view == null) {
+				TargetSurface surface = this.colours[index];
+				GpuTexture texture = surface == null ? null : surface.texture();
+				if (texture == null) {
 					continue;
 				}
 
-				colours.add(view);
+				colours.add(texture);
 				colourValues.add(this.pendingColour[index]);
 				this.pendingColour[index] = null;
 			}
@@ -525,22 +516,7 @@ final class ShadowTargets {
 			return;
 		}
 
-		if (colours.isEmpty()) {
-			encoder.clearDepthTexture(this.depth, FAR);
-			return;
-		}
-
-		PassDescriptor descriptor = PassDescriptor.create(() -> CLEAR_LABEL);
-		for (int index = 0; index < colours.size(); index++) {
-			descriptor.withColorAttachment(colours.get(index), Optional.of(colourValues.get(index)));
-		}
-
-		if (depth) {
-			descriptor.withDepthAttachment(this.depthAttachment, OptionalDouble.of(FAR));
-		}
-
-		descriptor.withRenderArea(new RenderPass.RenderArea(0, 0, this.resolution, this.resolution));
-		encoder.createRenderPass(descriptor.build()).close();
+		BatchTransfers.clearAll(encoder, colours, colourValues, depth ? this.depth : null, FAR);
 	}
 
 	private void stash() {

@@ -2,139 +2,132 @@ package dev.vitrail.render;
 
 import dev.vitrail.uniform.UniformSink;
 
-import com.mojang.blaze3d.buffers.Std140Builder;
+import net.minecraft.util.Mth;
 import org.joml.Matrix3fc;
 import org.joml.Matrix4fc;
 
+import java.nio.ByteBuffer;
+
 /**
- * Puts a block member's bytes into the game's own std140 builder.
+ * Writes std140 uniform block members directly into a native-order {@link ByteBuffer} without
+ * allocating a per-write {@code Std140Builder} wrapper.
  * <p>
- * This is the whole of the contact between the values and the graphics API, and it is deliberately
- * this thin: the layout rules live in the builder, which the game uses for its own blocks, so the
- * layout is the game's answer rather than a reading of the specification. The contact is not total,
- * and the two places that step outside it say so where they are: {@link #putVec3} below, and
- * {@code Std140Counter}, which writes nothing and therefore has no builder to defer to.
- * <p>
- * The builder has no {@code putMat3}, and neither has its size calculator, so a mat3 is composed
- * from three column puts. That is not a workaround, it is what a mat3 is in std140: three columns
- * each padded out to sixteen bytes.
+ * Offsets are aligned relative to the buffer's position at {@link #reset(ByteBuffer)} using the
+ * exact std140 rules matched by {@link dev.vitrail.uniform.Std140Counter}: scalars align to 4,
+ * vec2/ivec2 to 8, vec3/ivec3/vec4/ivec4/mat3/mat4 to 16; vec3/ivec3 consume 12 bytes (allowing a
+ * trailing scalar at +12), and mat3 writes three 16-byte columns padded with 0 in W.
  */
 final class Std140Sink implements UniformSink {
 
-	private Std140Builder builder;
+	private ByteBuffer buffer;
+	private int start;
 
 	Std140Sink() {
 	}
 
-	Std140Sink(Std140Builder builder) {
-		this.builder = builder;
+	Std140Sink(ByteBuffer buffer) {
+		reset(buffer);
 	}
 
-	Std140Sink reset(Std140Builder builder) {
-		this.builder = builder;
-
+	Std140Sink reset(ByteBuffer buffer) {
+		this.buffer = buffer;
+		this.start = buffer.position();
 		return this;
 	}
 
 	@Override
 	public UniformSink align(int alignment) {
-		this.builder.align(alignment);
+		int position = this.buffer.position();
+		int aligned = this.start + Mth.roundToward(position - this.start, alignment);
+		if (aligned != position) {
+			this.buffer.position(aligned);
+		}
 
 		return this;
 	}
 
 	@Override
 	public UniformSink putFloat(float v) {
-		this.builder.putFloat(v);
-
+		align(4);
+		this.buffer.putFloat(v);
 		return this;
 	}
 
 	@Override
 	public UniformSink putInt(int v) {
-		this.builder.putInt(v);
-
+		align(4);
+		this.buffer.putInt(v);
 		return this;
 	}
 
 	@Override
 	public UniformSink putVec2(float x, float y) {
-		this.builder.putVec2(x, y);
-
+		align(8);
+		this.buffer.putFloat(x).putFloat(y);
 		return this;
 	}
 
 	/**
-	 * Aligned on sixteen and consuming TWELVE, which is what the shader reads and not what
-	 * {@code Std140Builder.putVec3} does on every game: on 26.2 that one skips a fourth float on the
-	 * way out, so a member written after it lands four bytes past where the shader reads it, and on
-	 * 26.3 it no longer does. Written out here, the member after it lands in the same place on both.
-	 * Verified on the compiler: {@code vec3 a; float b;} puts b at twelve.
+	 * Aligned on sixteen and consuming twelve bytes, matching std140 layout on both MC 26.2 and
+	 * 26.3: {@code vec3 a; float b;} places {@code b} at byte offset 12.
 	 */
 	@Override
 	public UniformSink putVec3(float x, float y, float z) {
-		this.builder.align(16);
-		this.builder.putFloat(x).putFloat(y).putFloat(z);
-
+		align(16);
+		this.buffer.putFloat(x).putFloat(y).putFloat(z);
 		return this;
 	}
 
 	@Override
 	public UniformSink putVec4(float x, float y, float z, float w) {
-		this.builder.putVec4(x, y, z, w);
-
+		align(16);
+		this.buffer.putFloat(x).putFloat(y).putFloat(z).putFloat(w);
 		return this;
 	}
 
 	@Override
 	public UniformSink putIVec2(int x, int y) {
-		this.builder.putIVec2(x, y);
-
+		align(8);
+		this.buffer.putInt(x).putInt(y);
 		return this;
 	}
 
-	/** Twelve consumed, for the reason {@link #putVec3} gives. */
+	/** Twelve bytes consumed, matching {@link #putVec3}. */
 	@Override
 	public UniformSink putIVec3(int x, int y, int z) {
-		this.builder.align(16);
-		this.builder.putInt(x).putInt(y).putInt(z);
-
+		align(16);
+		this.buffer.putInt(x).putInt(y).putInt(z);
 		return this;
 	}
 
 	@Override
 	public UniformSink putIVec4(int x, int y, int z, int w) {
-		this.builder.putIVec4(x, y, z, w);
-
+		align(16);
+		this.buffer.putInt(x).putInt(y).putInt(z).putInt(w);
 		return this;
 	}
 
 	/**
-	 * Each column a vec4 with nought in its fourth float, because a matrix is laid out as an array
-	 * of its columns and an array element's stride is sixteen whatever the element is. So the three
-	 * columns sit at nought, sixteen and thirty two, and the matrix consumes forty eight, which is
-	 * what the compiler reports as its MatrixStride and the offset of the member after it.
-	 * <p>
-	 * <strong>Not the builder's vec3, which is what this used to be, and 26.3 is why.</strong> That
-	 * vec3 padded itself to sixteen on 26.2 and stops at twelve on 26.3, so the last column left
-	 * the matrix four bytes short there and every member after it read four bytes early until an
-	 * alignment happened to catch up. Where one did not, the damage reached whatever came next:
-	 * Complementary's {@code dh_terrain} read its {@code gbufferModelView} a column off, and the far
-	 * terrain's land was placed at the camera and clipped away whole. A vec4 is sixteen on both.
+	 * Three columns each padded out to sixteen bytes (48 bytes total), matching std140
+	 * {@code MatrixStride = 16}.
 	 */
 	@Override
 	public UniformSink putMat3(Matrix3fc m) {
-		this.builder.putVec4(m.m00(), m.m01(), m.m02(), 0.0F)
-				.putVec4(m.m10(), m.m11(), m.m12(), 0.0F)
-				.putVec4(m.m20(), m.m21(), m.m22(), 0.0F);
-
+		align(16);
+		this.buffer.putFloat(m.m00()).putFloat(m.m01()).putFloat(m.m02()).putFloat(0.0F);
+		this.buffer.putFloat(m.m10()).putFloat(m.m11()).putFloat(m.m12()).putFloat(0.0F);
+		this.buffer.putFloat(m.m20()).putFloat(m.m21()).putFloat(m.m22()).putFloat(0.0F);
 		return this;
 	}
 
 	@Override
 	public UniformSink putMat4(Matrix4fc m) {
-		this.builder.putMat4f(m);
-
+		align(16);
+		this.buffer
+				.putFloat(m.m00()).putFloat(m.m01()).putFloat(m.m02()).putFloat(m.m03())
+				.putFloat(m.m10()).putFloat(m.m11()).putFloat(m.m12()).putFloat(m.m13())
+				.putFloat(m.m20()).putFloat(m.m21()).putFloat(m.m22()).putFloat(m.m23())
+				.putFloat(m.m30()).putFloat(m.m31()).putFloat(m.m32()).putFloat(m.m33());
 		return this;
 	}
 }

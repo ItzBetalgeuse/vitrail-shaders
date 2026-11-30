@@ -256,7 +256,9 @@ public final class ShaderProperties {
 		// and one that decides a branch, so a census taken after the fold reports fewer directives
 		// than the pack has. Photon's #else at shaders.properties:495 is the one in the corpus.
 		for (String line : builder.lines) {
-			if (DIRECTIVE.matcher(line).matches()) {
+			int first = firstNonWhitespace(line);
+			if (first < line.length() && line.charAt(first) == '#'
+					&& DIRECTIVE.matcher(line).matches()) {
 				builder.directiveCount++;
 			}
 		}
@@ -271,293 +273,380 @@ public final class ShaderProperties {
 	}
 
 	private static void read(String line, Builder builder) {
-		if (DIRECTIVE.matcher(line).matches()) {
+		int len = line.length();
+		int start = firstNonWhitespace(line);
+		if (start == len) {
 			return;
 		}
 
-		Matcher profile = PROFILE.matcher(line);
-		if (profile.matches()) {
-			builder.profiles.put(profile.group(1), profile.group(2).trim());
+		char first = line.charAt(start);
+		// Directives (#if/#else/#endif) and comments (# ...) never match any key pattern below;
+		// directiveCount was already recorded on the raw lines in parse().
+		if (first == '#' || !isKeyStart(first)) {
 			return;
 		}
 
-		// Read flat here and re-read conditionally later. The keys have to be known before the
-		// conditionals can be evaluated, because a profile may decide them.
-		if (PROGRAM_ENABLED.matcher(line).matches()) {
-			return;
+		int end = start + 1;
+		while (end < len && isWordChar(line.charAt(end))) {
+			end++;
 		}
+		String prefix = line.substring(start, end);
 
-		Matcher uniform = CUSTOM_UNIFORM.matcher(line);
-		if (uniform.matches()) {
-			builder.customUniformTypes.put(uniform.group(3), uniform.group(2));
-			return;
-		}
-
-		Matcher mainColumns = MAIN_COLUMNS.matcher(line);
-		if (mainColumns.matches()) {
-			putColumns(builder, "", mainColumns.group(1));
-			return;
-		}
-
-		Matcher pageColumns = PAGE_COLUMNS.matcher(line);
-		if (pageColumns.matches()) {
-			putColumns(builder, pageColumns.group(1), pageColumns.group(2));
-			return;
-		}
-
-		Matcher screen = SCREEN.matcher(line);
-		if (screen.matches()) {
-			// The name of the page, "" for the one the pack opens on. A sub page is referred to
-			// from its parent by its own name, so the two are joined by name rather than nested.
-			String page = screen.group(1) == null ? "" : screen.group(1).substring(1);
-			// A second line for the same page REPLACES the first, which is how the reference
-			// reads the pair: the last assignment of a key is the key. Only the layout starts
-			// over; the token census below keeps counting what the pack wrote, dead line or not.
-			List<ScreenToken> slots = new ArrayList<>();
-			builder.screenLayout.put(page, slots);
-
-			// A run of SPACES and not a run of whitespace. The list directives are the only ones Iris
-			// splits on more than one space, and even there a tab is not a separator; every other
-			// directive of this file is split on a single space, which is why the two forms sit side
-			// by side here rather than one being used throughout.
-			for (String token : screen.group(2).trim().split(" +", -1)) {
-				if (token.isEmpty()) {
-					continue;
-				}
-
-				if (SCREEN_TOKEN.matcher(token).matches()) {
-					builder.screenTokens.add(token);
-				}
-
-				slots.add(slotOf(token));
-			}
-
-			return;
-		}
-
-		// Consumed here for the census only; the values come out of blend, which walks the
-		// conditionals for the reason alphaTests gives just below.
-		if (BLEND.matcher(line).matches()) {
-			builder.blendCount++;
-			return;
-		}
-
-		// Consumed here for the census only; the values come out of alphaTests, which walks the
-		// conditionals, because the reference reads this family off its preprocessed copy of the
-		// file. Not every family: it reads the screens, the sliders, the profiles and the feature
-		// lists off the raw one.
-		if (ALPHA_TEST.matcher(line).matches()) {
-			return;
-		}
-
-		// Replaced and not added to: a second line of the same name is the one that counts, which is
-		// how Iris reads both of them, and not how the sliders below are read, where the tokens of a
-		// second line join the first. Read so the refusal can say something: a pack that names
-		// what it cannot do without is answered with the names this engine has not built, instead
-		// of falling over later on whichever sampler its storage buffers happened to sit behind.
-		// What is served is settled at the chain, not here: this only carries the names.
-		Matcher features = IRIS_FEATURES.matcher(line);
-		if (features.matches()) {
-			List<String> named = new ArrayList<>();
-			for (String token : features.group(2).trim().split(" +", -1)) {
-				if (!token.isEmpty()) {
-					named.add(token);
+		switch (prefix) {
+			case "profile" -> {
+				Matcher profile = PROFILE.matcher(line);
+				if (profile.matches()) {
+					builder.profiles.put(profile.group(1), profile.group(2).trim());
+					return;
 				}
 			}
-
-			if (features.group(1).equals("required")) {
-				builder.requiredFeatures = named;
-			} else {
-				builder.optionalFeatures = named;
-			}
-
-			return;
-		}
-
-		Matcher sliders = SLIDERS.matcher(line);
-		if (sliders.matches()) {
-			for (String token : sliders.group(1).trim().split(" +", -1)) {
-				if (SCREEN_TOKEN.matcher(token).matches()) {
-					builder.sliders.add(token);
+			case "program" -> {
+				// Read flat here and re-read conditionally later. The keys have to be known before
+				// the conditionals can be evaluated, because a profile may decide them.
+				if (PROGRAM_ENABLED.matcher(line).matches()) {
+					return;
 				}
 			}
+			case "uniform", "variable" -> {
+				Matcher uniform = CUSTOM_UNIFORM.matcher(line);
+				if (uniform.matches()) {
+					builder.customUniformTypes.put(uniform.group(3), uniform.group(2));
+					return;
+				}
+			}
+			case "screen" -> {
+				Matcher mainColumns = MAIN_COLUMNS.matcher(line);
+				if (mainColumns.matches()) {
+					putColumns(builder, "", mainColumns.group(1));
+					return;
+				}
 
-			return;
-		}
+				Matcher pageColumns = PAGE_COLUMNS.matcher(line);
+				if (pageColumns.matches()) {
+					putColumns(builder, pageColumns.group(1), pageColumns.group(2));
+					return;
+				}
 
-		// Consumed here for the census only; the value comes out of endFlashShadows, which walks
-		// the conditionals.
-		if (END_FLASH_SHADOWS.matcher(line).matches()) {
-			return;
-		}
+				Matcher screen = SCREEN.matcher(line);
+				if (screen.matches()) {
+					// The name of the page, "" for the one the pack opens on. A sub page is
+					// referred to from its parent by its own name, so the two are joined by name
+					// rather than nested.
+					String page = screen.group(1) == null ? "" : screen.group(1).substring(1);
+					// A second line for the same page REPLACES the first, which is how the
+					// reference reads the pair: the last assignment of a key is the key. Only the
+					// layout starts over; the token census below keeps counting what the pack
+					// wrote, dead line or not.
+					List<ScreenToken> slots = new ArrayList<>();
+					builder.screenLayout.put(page, slots);
 
-		// Consumed here and read by rainDepth, which walks the conditionals. Consumed only where the
-		// value is one this engine reads, which is the rule the branches below follow: anything else
-		// belongs among the keys nothing reads, where the pack's author can see it.
-		Matcher rainDepth = RAIN_DEPTH.matcher(line);
-		if (rainDepth.matches() && truth(rainDepth.group(1).trim()) != null) {
-			return;
-		}
+					// A run of SPACES and not a run of whitespace. The list directives are the only
+					// ones Iris splits on more than one space, and even there a tab is not a
+					// separator; every other directive of this file is split on a single space,
+					// which is why the two forms sit side by side here rather than one being used
+					// throughout.
+					for (String token : screen.group(2).trim().split(" +", -1)) {
+						if (token.isEmpty()) {
+							continue;
+						}
 
-		// Same rule for the shadow casters: consumed where the word is one this engine acts on, and
-		// left among the keys nothing reads where it is not, so a pack writing a fifth spelling can
-		// see that it was not understood.
-		Matcher caster = SHADOW_CASTER.matcher(line);
-		if (caster.matches() && truth(caster.group(2).trim()) != null) {
-			return;
-		}
+						if (SCREEN_TOKEN.matcher(token).matches()) {
+							builder.screenTokens.add(token);
+						}
 
-		// The seventh word of that family, on the casters' rule and not the culling state's: a value
-		// this cannot read leaves the default standing, and the default is ON, so a line nothing
-		// could read has to stay visible rather than pass for a refusal that was honoured.
-		Matcher dhShadow = DH_SHADOW.matcher(line);
-		if (dhShadow.matches() && truth(dhShadow.group(1).trim()) != null) {
-			return;
-		}
+						slots.add(slotOf(token));
+					}
 
-		// The culling state goes with separateAo below rather than with the casters above, and for
-		// that entry's reason: a word this cannot read is not stepped over, it is what puts the
-		// state back to the default, so the line is read whether the word is one of the four or not.
-		Matcher culling = SHADOW_CULLING.matcher(line);
-		if (culling.matches()) {
-			return;
-		}
+					return;
+				}
+			}
+			case "blend" -> {
+				// Consumed here for the census only; the values come out of blend, which walks the
+				// conditionals for the reason alphaTests gives just below.
+				if (BLEND.matcher(line).matches()) {
+					builder.blendCount++;
+					return;
+				}
+			}
+			case "alphaTest" -> {
+				// Consumed here for the census only; the values come out of alphaTests, which walks
+				// the conditionals, because the reference reads this family off its preprocessed
+				// copy of the file. Not every family: it reads the screens, the sliders, the
+				// profiles and the feature lists off the raw one.
+				if (ALPHA_TEST.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "iris" -> {
+				// Replaced and not added to: a second line of the same name is the one that counts,
+				// which is how Iris reads both of them, and not how the sliders below are read,
+				// where the tokens of a second line join the first. Read so the refusal can say
+				// something: a pack that names what it cannot do without is answered with the names
+				// this engine has not built, instead of falling over later on whichever sampler its
+				// storage buffers happened to sit behind. What is served is settled at the chain,
+				// not here: this only carries the names.
+				Matcher features = IRIS_FEATURES.matcher(line);
+				if (features.matches()) {
+					List<String> named = new ArrayList<>();
+					for (String token : features.group(2).trim().split(" +", -1)) {
+						if (!token.isEmpty()) {
+							named.add(token);
+						}
+					}
 
-		// And NOT the same rule for this one, whatever its neighbour above does: a word this cannot
-		// read is not ignored here, it is what leaves the default standing, so the line is read
-		// whether the word is one or not. Left among the keys nothing reads, it would tell its
-		// author that nothing looks at a line which had just overruled the one before it.
-		Matcher separateAo = SEPARATE_AO.matcher(line);
-		if (separateAo.matches()) {
-			return;
-		}
+					if (features.group(1).equals("required")) {
+						builder.requiredFeatures = named;
+					} else {
+						builder.optionalFeatures = named;
+					}
 
-		// On that same rule, and read for the same reason: a word this cannot read leaves the
-		// default standing rather than being stepped over.
-		if (BREAKS_ANISOTROPY.matcher(line).matches()) {
-			return;
-		}
+					return;
+				}
+			}
+			case "sliders" -> {
+				Matcher sliders = SLIDERS.matcher(line);
+				if (sliders.matches()) {
+					for (String token : sliders.group(1).trim().split(" +", -1)) {
+						if (SCREEN_TOKEN.matcher(token).matches()) {
+							builder.sliders.add(token);
+						}
+					}
 
-		// And on that rule too, for that reason: a word this cannot read is what puts the answer back
-		// to the default, so the line is read whether the word is one of the four or not.
-		if (OLD_HAND_LIGHT.matcher(line).matches()) {
-			return;
-		}
+					return;
+				}
+			}
+			case "endFlashShadows" -> {
+				// Consumed here for the census only; the value comes out of endFlashShadows, which
+				// walks the conditionals.
+				if (END_FLASH_SHADOWS.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "rain" -> {
+				// Consumed here and read by rainDepth, which walks the conditionals. Consumed only
+				// where the value is one this engine reads, which is the rule the branches below
+				// follow: anything else belongs among the keys nothing reads, where the pack's
+				// author can see it.
+				Matcher rainDepth = RAIN_DEPTH.matcher(line);
+				if (rainDepth.matches() && truth(rainDepth.group(1).trim()) != null) {
+					return;
+				}
+			}
+			case "shadowTerrain", "shadowTranslucent", "shadowEntities", "shadowPlayer",
+					"shadowBlockEntities", "shadowLightBlockEntities" -> {
+				// Same rule for the shadow casters: consumed where the word is one this engine acts
+				// on, and left among the keys nothing reads where it is not, so a pack writing a
+				// fifth spelling can see that it was not understood.
+				Matcher caster = SHADOW_CASTER.matcher(line);
+				if (caster.matches() && truth(caster.group(2).trim()) != null) {
+					return;
+				}
+			}
+			case "dhShadow" -> {
+				// The seventh word of that family, on the casters' rule and not the culling
+				// state's: a value this cannot read leaves the default standing, and the default is
+				// ON, so a line nothing could read has to stay visible rather than pass for a
+				// refusal that was honoured.
+				Matcher dhShadow = DH_SHADOW.matcher(line);
+				if (dhShadow.matches() && truth(dhShadow.group(1).trim()) != null) {
+					return;
+				}
+			}
+			case "shadow" -> {
+				// The culling state goes with separateAo below rather than with the casters above,
+				// and for that entry's reason: a word this cannot read is not stepped over, it is
+				// what puts the state back to the default, so the line is read whether the word is
+				// one of the four or not.
+				if (SHADOW_CULLING.matcher(line).matches()) {
+					return;
+				}
 
-		// The same rule again, and the same reason.
-		if (OLD_LIGHTING.matcher(line).matches()) {
-			return;
-		}
+				// Consumed on the casters' rule: a value that is not a boolean is honoured nowhere,
+				// so it has to stay visible among the keys nothing reads. The state itself comes
+				// out of shadowEnabled, under the conditionals.
+				Matcher shadowEnabled = SHADOW_ENABLED.matcher(line);
+				if (shadowEnabled.matches() && truth(shadowEnabled.group(1).trim()) != null) {
+					return;
+				}
+			}
+			case "separateAo" -> {
+				// And NOT the same rule for this one, whatever its neighbour above does: a word
+				// this cannot read is not ignored here, it is what leaves the default standing, so
+				// the line is read whether the word is one or not. Left among the keys nothing
+				// reads, it would tell its author that nothing looks at a line which had just
+				// overruled the one before it.
+				if (SEPARATE_AO.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "breaksAnisotropy" -> {
+				// On that same rule, and read for the same reason: a word this cannot read leaves
+				// the default standing rather than being stepped over.
+				if (BREAKS_ANISOTROPY.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "oldHandLight" -> {
+				// And on that rule too, for that reason: a word this cannot read is what puts the
+				// answer back to the default, so the line is read whether the word is one of the
+				// four or not.
+				if (OLD_HAND_LIGHT.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "oldLighting" -> {
+				// The same rule again, and the same reason.
+				if (OLD_LIGHTING.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "size" -> {
+				// Consumed here for the census only; the values come out of sizeBuffers, which
+				// walks the conditionals.
+				if (SIZE_BUFFER.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "sun", "moon", "stars", "sky" -> {
+				// Consumed only when the value is one of the four words that mean something, and
+				// read again conditionally by skyElements. A line that says anything else falls
+				// through to the ignored keys, which is where a reader has to be able to find it:
+				// one pack of the corpus writes sun=off and moon=off, which neither Iris nor
+				// OptiFine reads as false, so its sun and its moon keep being drawn and nothing
+				// else would say why.
+				Matcher element = SKY_ELEMENT.matcher(line);
+				if (element.matches() && truth(element.group(2).trim()) != null) {
+					return;
+				}
+			}
+			case "clouds" -> {
+				// The same rule for the fifth word, on its own three values: a clouds= line naming
+				// something else is a line nothing here reads, and it belongs among the keys that
+				// say so.
+				Matcher clouds = CLOUDS.matcher(line);
+				if (clouds.matches() && CloudSetting.of(clouds.group(1).trim()) != null) {
+					return;
+				}
+			}
+			case "dhClouds" -> {
+				Matcher dhClouds = DH_CLOUDS.matcher(line);
+				if (dhClouds.matches() && CloudSetting.ofDistant(dhClouds.group(1).trim()) != null) {
+					return;
+				}
+			}
+			case "weather" -> {
+				// The same rule for the two word member of that family, and it takes EITHER word: a
+				// line is honoured as soon as one of the two says something this engine reads, so
+				// testing the first alone would count "weather = on false" among the keys nothing
+				// reads while its second word really did take the splashes away. A line whose two
+				// words are both unreadable falls through, which is where a reader has to be able to
+				// find it.
+				Matcher weather = WEATHER.matcher(line);
+				if (weather.matches() && reads(weather.group(1).trim().split(" ", 0))) {
+					return;
+				}
+			}
+			case "particles" -> {
+				// Consumed and not kept: the two are read by particleOrdering, which walks the
+				// conditionals, and falling through here would leave them among the keys nothing
+				// reads. That is not cosmetic on this pair. Five packs of the corpus write
+				// particles.ordering, so the count would say the engine ignores the very directive
+				// it now reads and writes a line about.
+				//
+				// And consumed only where the value is one that is really read, which is the rule
+				// the three branches above follow and not the custom textures' rule: an ordering
+				// with no word after the equals sign, or a before.deferred that is not one of the
+				// four booleans, is honoured nowhere, so it has to stay visible among the keys
+				// nothing reads.
+				Matcher ordering = PARTICLE_ORDERING.matcher(line);
+				if (ordering.matches() && !ordering.group(1).trim().isEmpty()) {
+					return;
+				}
 
-		// Consumed here for the census only; the values come out of sizeBuffers, which walks the
-		// conditionals.
-		if (SIZE_BUFFER.matcher(line).matches()) {
-			return;
-		}
+				// TRUE alone, and not any boolean: particleOrdering acts on the yes and does
+				// nothing at all with the no, Iris reading the same word the same way. A false left
+				// consumed here would be a line neither honoured nor counted.
+				Matcher before = PARTICLES_BEFORE_DEFERRED.matcher(line);
+				if (before.matches() && Boolean.TRUE.equals(truth(before.group(1).trim()))) {
+					return;
+				}
+			}
+			case "flip" -> {
+				// Consumed here for the census only, and only when the value is a boolean: the
+				// lines come out of flips, which walks the conditionals, and anything else falls
+				// through to the ignored keys.
+				Matcher flip = FLIP.matcher(line);
+				if (flip.matches() && flipValue(flip) != null) {
+					return;
+				}
+			}
+			case "texture" -> {
+				// Consumed here for the census only; the path comes out of noiseTexturePath, which
+				// walks the conditionals like the other directive readers below.
+				if (TEXTURE_NOISE.matcher(line).matches()) {
+					return;
+				}
 
-		// Consumed only when the value is one of the four words that mean something, and read again
-		// conditionally by skyElements. A line that says anything else falls through to the ignored
-		// keys, which is where a reader has to be able to find it: one pack of the corpus writes
-		// sun=off and moon=off, which neither Iris nor OptiFine reads as false, so its sun and its
-		// moon keep being drawn and
-		// nothing else would say why.
-		Matcher element = SKY_ELEMENT.matcher(line);
-		if (element.matches() && truth(element.group(2).trim()) != null) {
-			return;
-		}
-
-		// The same rule for the fifth word, on its own three values: a clouds= line naming something
-		// else is a line nothing here reads, and it belongs among the keys that say so.
-		Matcher clouds = CLOUDS.matcher(line);
-		if (clouds.matches() && CloudSetting.of(clouds.group(1).trim()) != null) {
-			return;
-		}
-
-		Matcher dhClouds = DH_CLOUDS.matcher(line);
-		if (dhClouds.matches() && CloudSetting.ofDistant(dhClouds.group(1).trim()) != null) {
-			return;
-		}
-
-		// The same rule for the two word member of that family, and it takes EITHER word: a line is
-		// honoured as soon as one of the two says something this engine reads, so testing the first
-		// alone would count "weather = on false" among the keys nothing reads while its second word
-		// really did take the splashes away. A line whose two words are both unreadable falls
-		// through, which is where a reader has to be able to find it.
-		Matcher weather = WEATHER.matcher(line);
-		if (weather.matches() && reads(weather.group(1).trim().split(" ", 0))) {
-			return;
-		}
-
-		// Consumed and not kept: the two are read by particleOrdering, which walks the conditionals,
-		// and falling through here would leave them among the keys nothing reads. That is not
-		// cosmetic on this pair. Five packs of the corpus write particles.ordering, so the count
-		// would say the engine ignores the very directive it now reads and writes a line about.
-		//
-		// And consumed only where the value is one that is really read, which is the rule the three
-		// branches above follow and not the custom textures' rule: an ordering with no word after
-		// the equals sign, or a before.deferred that is not one of the four booleans, is honoured
-		// nowhere, so it has to stay visible among the keys nothing reads.
-		Matcher ordering = PARTICLE_ORDERING.matcher(line);
-		if (ordering.matches() && !ordering.group(1).trim().isEmpty()) {
-			return;
-		}
-
-		// TRUE alone, and not any boolean: particleOrdering acts on the yes and does nothing at all
-		// with the no, Iris reading the same word the same way. A false left consumed here would be
-		// a line neither honoured nor counted.
-		Matcher before = PARTICLES_BEFORE_DEFERRED.matcher(line);
-		if (before.matches() && Boolean.TRUE.equals(truth(before.group(1).trim()))) {
-			return;
-		}
-
-		// Consumed here for the census only, and only when the value is a boolean: the lines come
-		// out of flips, which walks the conditionals, and anything else falls through to the
-		// ignored keys.
-		Matcher flip = FLIP.matcher(line);
-		if (flip.matches() && flipValue(flip) != null) {
-			return;
-		}
-
-		// Consumed here for the census only; the path comes out of noiseTexturePath, which walks
-		// the conditionals like the other directive readers below.
-		Matcher noise = TEXTURE_NOISE.matcher(line);
-		if (noise.matches()) {
-			return;
-		}
-
-		// Consumed on the casters' rule: a value that is not a boolean is honoured nowhere, so
-		// it has to stay visible among the keys nothing reads. The state itself comes out of
-		// shadowEnabled, under the conditionals.
-		Matcher shadowEnabled = SHADOW_ENABLED.matcher(line);
-		if (shadowEnabled.matches() && truth(shadowEnabled.group(1).trim()) != null) {
-			return;
-		}
-
-		// Consumed and not kept: the rest of the family is read by customTextures, which walks the
-		// conditionals. Falling through here would leave those lines among the keys nothing reads
-		// and make that count say the engine ignores what it now honours.
-		if (CUSTOM_TEXTURE.matcher(line).matches()) {
-			return;
-		}
-
-		// Same reason as the texture family: the live lines are walked later, with the
-		// conditionals, and falling through would count {@code image} as a prefix nobody reads.
-		if (IMAGE.matcher(line).matches()) {
-			return;
-		}
-
-		// Same reason as the image family: the live lines are walked later, and falling through
-		// would count {@code bufferObject} as a prefix nobody reads.
-		if (BUFFER_OBJECT.matcher(line).matches()) {
-			return;
+				// Consumed and not kept: the rest of the family is read by customTextures, which
+				// walks the conditionals. Falling through here would leave those lines among the
+				// keys nothing reads and make that count say the engine ignores what it now
+				// honours.
+				if (CUSTOM_TEXTURE.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "customTexture" -> {
+				if (CUSTOM_TEXTURE.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "image" -> {
+				// Same reason as the texture family: the live lines are walked later, with the
+				// conditionals, and falling through would count {@code image} as a prefix nobody
+				// reads.
+				if (IMAGE.matcher(line).matches()) {
+					return;
+				}
+			}
+			case "bufferObject" -> {
+				// Same reason as the image family: the live lines are walked later, and falling
+				// through would count {@code bufferObject} as a prefix nobody reads.
+				if (BUFFER_OBJECT.matcher(line).matches()) {
+					return;
+				}
+			}
+			default -> {
+				// Handled by the ignored-prefix fallback below.
+			}
 		}
 
 		// Anything left is counted by its first segment rather than dropped. That is what makes
 		// a typo visible: one pack writes "progam.<name>.enabled" and loses the program.
-		Matcher other = OTHER_KEY.matcher(line);
-		if (other.matches()) {
-			builder.ignoredPrefixes.merge(other.group(1), 1, Integer::sum);
+		if (end < len && (line.charAt(end) == '.' || line.charAt(end) == '=')
+				&& OTHER_KEY.matcher(line).matches()) {
+			builder.ignoredPrefixes.merge(prefix, 1, Integer::sum);
 		}
+	}
+
+	private static int firstNonWhitespace(String line) {
+		int len = line.length();
+		int index = 0;
+		while (index < len) {
+			char c = line.charAt(index);
+			if (c != ' ' && c != '\t' && c != '\n' && c != '\u000B' && c != '\f' && c != '\r') {
+				break;
+			}
+			index++;
+		}
+		return index;
+	}
+
+	private static boolean isKeyStart(char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	}
+
+	private static boolean isWordChar(char c) {
+		return isKeyStart(c) || (c >= '0' && c <= '9');
 	}
 
 	/**

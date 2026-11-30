@@ -5,9 +5,7 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.ShaderSource;
@@ -20,7 +18,6 @@ import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import net.minecraft.client.renderer.BindGroupLayouts;
-import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.resources.Identifier;
 
 import java.io.IOException;
@@ -192,9 +189,9 @@ public final class TemporalAccumulation {
 		return VERTEX_ID.equals(id) ? VERTEX : null;
 	});
 
+	private final Std140Sink sink = new Std140Sink();
 	private RenderPipeline pipeline;
 	private TargetSurface[] history;
-	private MappableRingBuffer block;
 
 	private boolean refused;
 	private int current;
@@ -274,7 +271,7 @@ public final class TemporalAccumulation {
 	 * @param vectors what {@link MotionVectors} wrote, at the render size, or null on a frame it did
 	 *                not draw
 	 */
-	GpuTextureView fold(CommandEncoder encoder, GpuDevice device, GpuBuffer quad,
+	GpuTextureView fold(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad,
 			GpuTextureView scene, GpuTextureView vectors, int width, int height, int renderWidth,
 			int renderHeight) {
 		if (!wanted()) {
@@ -315,9 +312,9 @@ public final class TemporalAccumulation {
 		// hand the clamp a neighbourhood of whatever the driver left. One frame of the scene alone.
 		float weight = this.primed ? NEW_WEIGHT : 1.0F;
 
-		this.block.rotate();
-		try (GpuBufferSlice.MappedView mapped = this.block.currentBuffer().map(false, true)) {
-			Std140Builder.intoBuffer(mapped.data())
+		GpuBufferSlice uniform = FrameUniformRing.allocate(device, BLOCK_BYTES);
+		try (GpuBufferSlice.MappedView mapped = uniform.map(false, true)) {
+			this.sink.reset(mapped.data())
 					.putVec2(1.0F / width, 1.0F / height)
 					.putVec2(1.0F / renderWidth, 1.0F / renderHeight)
 					.putFloat(weight);
@@ -327,8 +324,8 @@ public final class TemporalAccumulation {
 				Optional.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setUniform(UNIFORM_BLOCK, this.block.currentBuffer());
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setUniform(UNIFORM_BLOCK, uniform);
+			pass.setVertexBuffer(0, quad);
 			GraphicsApi.bindTexture(pass, CURRENT, scene,
 					RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
 			// LINEAR on the history, because the reprojected coordinate lands between texels and a
@@ -365,11 +362,6 @@ public final class TemporalAccumulation {
 			this.history = null;
 		}
 
-		if (this.block != null) {
-			this.block.close();
-			this.block = null;
-		}
-
 		this.current = 0;
 		this.primed = false;
 	}
@@ -390,8 +382,6 @@ public final class TemporalAccumulation {
 			this.history[0] = new TargetSurface(LABEL, FORMAT, false, width, height);
 			this.history[1] = new TargetSurface(LABEL + ", the frame before", FORMAT, false, width,
 					height);
-			this.block = new MappableRingBuffer(() -> LABEL,
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, BLOCK_BYTES);
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {

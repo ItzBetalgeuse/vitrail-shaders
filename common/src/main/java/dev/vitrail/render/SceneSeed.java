@@ -8,7 +8,7 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.ShaderSource;
@@ -481,7 +481,7 @@ final class SceneSeed {
 	 *         and a false from it means the scene is in and the rest of the gbuffer still holds what
 	 *         the block behind wrote. No caller reads this today
 	 */
-	boolean draw(CommandEncoder encoder, GpuBuffer quad, GpuTextureView scene,
+	boolean draw(CommandEncoder encoder, GpuBufferSlice quad, GpuTextureView scene,
 			GpuTextureView covered, GpuTextureView live, GpuTextureView distant,
 			ColorTargets targets) {
 		GpuTextureView into = targets.view(this.seed.target(), this.seed.side());
@@ -495,7 +495,7 @@ final class SceneSeed {
 		try (RenderPass pass = encoder.createRenderPass(() -> LABEL, into, Optional.empty())) {
 			GraphicsApi.setPipeline(pass, this.pipeline);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			GraphicsApi.bindTexture(pass, SAMPLER, scene,
 					RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
 			// NEAREST on both, and it matters more here than anywhere: the mask is the size of the
@@ -524,7 +524,7 @@ final class SceneSeed {
 	 *         where dropping one attachment is not open to this: the pipeline carries a state per
 	 *         target and the pass refuses to bind against any other count
 	 */
-	private boolean empty(CommandEncoder encoder, GpuBuffer quad, GpuTextureView covered,
+	private boolean empty(CommandEncoder encoder, GpuBufferSlice quad, GpuTextureView covered,
 			GpuTextureView live, ColorTargets targets) {
 		PassDescriptor descriptor = PassDescriptor.create(() -> EMPTY_LABEL);
 		int width = 0;
@@ -550,7 +550,7 @@ final class SceneSeed {
 		try (RenderPass pass = encoder.createRenderPass(descriptor.build())) {
 			GraphicsApi.setPipeline(pass, this.empties);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			// NEAREST on both, and for the reason the draw above gives: a texel of the mask is a
 			// pixel, and the two depths are compared for having moved.
 			GraphicsApi.bindTexture(pass, COVERAGE, covered,

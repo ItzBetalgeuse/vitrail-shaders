@@ -4,6 +4,7 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.vertex.BufferBuilder;
@@ -97,6 +98,7 @@ final class HorizonCone {
 	private static final String LABEL = "Vitrail horizon cone";
 
 	private GpuBuffer buffer;
+	private GpuBufferSlice bufferSlice;
 
 	/** The radius the buffer really holds, and nought while there is no buffer. */
 	private int radius;
@@ -131,6 +133,7 @@ final class HorizonCone {
 
 			try (MeshData mesh = builder.buildOrThrow()) {
 				this.buffer = device.createBuffer(() -> LABEL, GpuBuffer.USAGE_VERTEX, mesh.vertexBuffer());
+				this.bufferSlice = this.buffer.slice();
 			}
 		}
 	}
@@ -165,7 +168,7 @@ final class HorizonCone {
 			return;
 		}
 
-		pass.setVertexBuffer(0, this.buffer.slice());
+		pass.setVertexBuffer(0, this.bufferSlice);
 		pass.draw(VERTICES, 1, 0, 0);
 
 		// Once, and it is the only proof this lot can leave outside the picture: the band it closes
@@ -183,6 +186,7 @@ final class HorizonCone {
 		if (this.buffer != null) {
 			this.buffer.close();
 			this.buffer = null;
+			this.bufferSlice = null;
 		}
 
 		this.radius = 0;

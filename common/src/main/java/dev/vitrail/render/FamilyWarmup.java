@@ -2,8 +2,10 @@ package dev.vitrail.render;
 
 import dev.vitrail.glsl.LoadClock;
 import dev.vitrail.glsl.TranslationCache;
-import dev.vitrail.pack.option.OptionValue;
+import dev.vitrail.pack.option.OptionIndex;
+import dev.vitrail.pack.option.SettingSet;
 import dev.vitrail.pack.source.OpenedPack;
+import dev.vitrail.pack.source.ShaderProperties;
 import dev.vitrail.render.timing.PassTimings;
 import dev.vitrail.Vitrail;
 
@@ -27,7 +29,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -70,10 +71,14 @@ final class FamilyWarmup {
 	/** The six families in the one order that holds everywhere, the chain's own list. */
 	private final List<FamilyDraw> families;
 
-	/** What opens the pack again on the worker: the archive, the chosen values and the profile. */
+	/**
+	 * What opens the pack again on the worker: the archive path plus the immutable option index,
+	 * parsed properties, and resolved settings already built by the owning chain.
+	 */
 	private final Path packPath;
-	private final Map<String, OptionValue> chosen;
-	private final String profile;
+	private final OptionIndex options;
+	private final ShaderProperties properties;
+	private final SettingSet settings;
 
 	/**
 	 * The chain's lock over the six family program maps, held here as well because the worker is
@@ -121,12 +126,13 @@ final class FamilyWarmup {
 	private final AtomicInteger warmServed = new AtomicInteger();
 	private final AtomicInteger warmTotal = new AtomicInteger();
 
-	FamilyWarmup(List<FamilyDraw> families, Path packPath, Map<String, OptionValue> chosen,
-			String profile, Object familyMaps) {
+	FamilyWarmup(List<FamilyDraw> families, Path packPath, OptionIndex options,
+			ShaderProperties properties, SettingSet settings, Object familyMaps) {
 		this.families = families;
 		this.packPath = packPath;
-		this.chosen = chosen;
-		this.profile = profile;
+		this.options = options;
+		this.properties = properties;
+		this.settings = settings;
 		this.familyMaps = familyMaps;
 	}
 
@@ -194,7 +200,8 @@ final class FamilyWarmup {
 				// header they share are worked out once on this worker rather than once per family:
 				// the families used to be five of every six walks a warm load made of the archive.
 				// A family that reads later on its own, at a first draw, still opens for itself.
-				try (OpenedPack shared = OpenedPack.open(this.packPath, this.chosen, this.profile)) {
+				try (OpenedPack shared = OpenedPack.openWith(this.packPath, this.options,
+						this.properties, this.settings)) {
 					for (int family = 0; family < this.families.size(); family++) {
 						FamilyDraw read = this.families.get(family);
 						prefetchFamily(() -> read.prefetch(shared));

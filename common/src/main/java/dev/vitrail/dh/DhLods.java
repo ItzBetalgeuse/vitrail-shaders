@@ -7,6 +7,7 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -590,7 +591,8 @@ public final class DhLods {
 	 * package is this record and not a wrapper of DH's, so that nothing downstream of it is
 	 * reflective.
 	 */
-	public record Piece(GpuBuffer vertices, GpuBuffer indices, int indexCount) {
+	public record Piece(GpuBuffer vertices, GpuBufferSlice verticesSlice, GpuBuffer indices,
+			int indexCount) {
 	}
 
 	private static void resolve() {
@@ -937,7 +939,8 @@ public final class DhLods {
 						&& indices instanceof GpuBuffer indexBuffer
 						&& !vertexBuffer.isClosed()) {
 					checkStride(vertexBuffer, written);
-					pieces.add(new Piece(vertexBuffer, indexBuffer, indexCountField.getInt(wrapper)));
+					pieces.add(new Piece(vertexBuffer, vertexBuffer.slice(), indexBuffer,
+							indexCountField.getInt(wrapper)));
 				}
 			}
 

@@ -11,11 +11,13 @@ import com.mojang.blaze3d.vulkan.VulkanConst;
 import com.mojang.blaze3d.vulkan.VulkanGpuTexture;
 import com.mojang.blaze3d.vulkan.VulkanRenderPass;
 import org.joml.Vector4fc;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkClearColorValue;
+import org.lwjgl.vulkan.VkClearDepthStencilValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkImageBlit;
@@ -460,13 +462,15 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 	}
 
 	/**
-	 * Records independent colour clears across all mip levels back-to-back and closes the batch
-	 * with a single transfer tail barrier. Integer formats fall back to the game's encoder.
+	 * Records independent colour clears (float, normalised, and integer formats) and an optional
+	 * depth clear across all mip levels back-to-back and closes the batch with a single transfer
+	 * tail barrier.
 	 */
 	@Override
-	public boolean vitrail$clearColorTextures(List<GpuTexture> textures, List<Vector4fc> colours) {
+	public boolean vitrail$clearTargets(List<GpuTexture> textures, List<Vector4fc> colours,
+			@Nullable GpuTexture depth, double depthValue) {
 		if (this.currentRenderPass != null || PassBarrier.full()
-				|| textures.size() != colours.size() || textures.isEmpty()) {
+				|| textures.size() != colours.size() || (textures.isEmpty() && depth == null)) {
 			return false;
 		}
 
@@ -474,37 +478,69 @@ public abstract class VulkanCommandEncoderMixin implements MipmapCommands {
 		for (int i = 0; i < count; i++) {
 			GpuTexture texture = textures.get(i);
 			if (!(texture instanceof VulkanGpuTexture) || texture.isClosed()
-					|| integer(texture)
 					|| (VulkanConst.formatAspectMask(texture.getFormat())
 							& VK10.VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
 				return false;
 			}
 		}
 
+		if (depth != null && (!(depth instanceof VulkanGpuTexture) || depth.isClosed()
+				|| (VulkanConst.formatAspectMask(depth.getFormat())
+						& VK10.VK_IMAGE_ASPECT_DEPTH_BIT) == 0)) {
+			return false;
+		}
+
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkCommandBuffer commands = vitrail$commandBuffer();
-			VkClearColorValue value = VkClearColorValue.calloc(stack);
 			VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
-					.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
 					.baseMipLevel(0)
 					.baseArrayLayer(0)
 					.layerCount(1);
-			for (int i = 0; i < count; i++) {
-				VulkanGpuTexture texture = (VulkanGpuTexture) textures.get(i);
-				Vector4fc colour = colours.get(i);
-				value.float32(0, colour.x())
-						.float32(1, colour.y())
-						.float32(2, colour.z())
-						.float32(3, colour.w());
-				range.levelCount(texture.getMipLevels());
-				VK12.vkCmdClearColorImage(commands, texture.vkImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
-						value, range);
+			if (count > 0) {
+				VkClearColorValue value = VkClearColorValue.calloc(stack);
+				range.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT);
+				for (int i = 0; i < count; i++) {
+					VulkanGpuTexture texture = (VulkanGpuTexture) textures.get(i);
+					Vector4fc colour = colours.get(i);
+					vitrail$putClearColour(value, texture, colour);
+					range.levelCount(texture.getMipLevels());
+					VK12.vkCmdClearColorImage(commands, texture.vkImage(),
+							VK10.VK_IMAGE_LAYOUT_GENERAL, value, range);
+				}
+			}
+
+			if (depth != null) {
+				VkClearDepthStencilValue depthClear = VkClearDepthStencilValue.calloc(stack)
+						.depth((float) depthValue);
+				range.aspectMask(VK10.VK_IMAGE_ASPECT_DEPTH_BIT)
+						.levelCount(depth.getMipLevels());
+				VK12.vkCmdClearDepthStencilImage(commands, ((VulkanGpuTexture) depth).vkImage(),
+						VK10.VK_IMAGE_LAYOUT_GENERAL, depthClear, range);
 			}
 
 			vitrail$chainTailBarrier(commands, stack);
 		}
 
 		return true;
+	}
+
+	@Unique
+	private static void vitrail$putClearColour(VkClearColorValue value, GpuTexture texture,
+			Vector4fc colour) {
+		switch (texture.getFormat().componentType()) {
+			case SINT_8, SINT_16, SINT_32 -> value.int32(0, (int) colour.x())
+					.int32(1, (int) colour.y())
+					.int32(2, (int) colour.z())
+					.int32(3, (int) colour.w());
+			case UINT_8, UINT_16, UINT_32 -> value.uint32(0, (int) Math.max(0.0F, colour.x()))
+					.uint32(1, (int) Math.max(0.0F, colour.y()))
+					.uint32(2, (int) Math.max(0.0F, colour.z()))
+					.uint32(3, (int) Math.max(0.0F, colour.w()));
+			default -> value.float32(0, colour.x())
+					.float32(1, colour.y())
+					.float32(2, colour.z())
+					.float32(3, colour.w());
+		}
 	}
 
 	/**

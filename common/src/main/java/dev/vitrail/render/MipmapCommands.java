@@ -2,6 +2,7 @@ package dev.vitrail.render;
 
 import com.mojang.blaze3d.textures.GpuTexture;
 import org.joml.Vector4fc;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -52,11 +53,13 @@ public interface MipmapCommands {
 	boolean vitrail$copyTextures(List<GpuTexture> sources, List<GpuTexture> destinations);
 
 	/**
-	 * Clears every mip level of every {@code (textures[i], colours[i])} pair back-to-back on the
-	 * frame's command buffer and emits one narrow transfer barrier after the whole batch.
+	 * Clears every mip level of every {@code (textures[i], colours[i])} pair and an optional depth
+	 * texture back-to-back on the frame's command buffer and emits one narrow transfer barrier
+	 * after the whole batch.
 	 *
 	 * @return false when a pass is open, the wide barrier diagnostic is armed, or any image cannot
 	 *         take this road, in which case nothing was recorded and the caller falls back
 	 */
-	boolean vitrail$clearColorTextures(List<GpuTexture> textures, List<Vector4fc> colours);
+	boolean vitrail$clearTargets(List<GpuTexture> textures, List<Vector4fc> colours,
+			@Nullable GpuTexture depth, double depthValue);
 }

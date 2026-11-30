@@ -1,5 +1,6 @@
 package dev.vitrail.glsl;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.List;
 
@@ -91,5 +93,34 @@ class DiskCacheStoreTest {
 		assertTrue(Files.exists(newerSibling));
 		assertFalse(Files.exists(olderSibling));
 		assertFalse(Files.exists(foreign));
+	}
+
+	@Test
+	void feedUtf8MatchesLengthPrefixedGetBytesForAsciiLargeAndUnicode() {
+		String[] samples = {
+				"",
+				"vertex",
+				"a".repeat(4091),
+				"b".repeat(4092),
+				"c".repeat(4093),
+				"vec4 color = texture(colortex0, uv);\n".repeat(400),
+				"cafe\u00e9 \u65e5\u672c\u8a9e \uD83C\uDF08"
+		};
+
+		for (String sample : samples) {
+			MessageDigest fast = DiskCacheStore.sha256();
+			DiskCacheStore.feedUtf8(fast, sample);
+
+			MessageDigest ref = DiskCacheStore.sha256();
+			byte[] raw = sample.getBytes(StandardCharsets.UTF_8);
+			ref.update(new byte[] {
+					(byte) (raw.length >>> 24), (byte) (raw.length >>> 16),
+					(byte) (raw.length >>> 8), (byte) raw.length
+			});
+			ref.update(raw);
+
+			assertArrayEquals(ref.digest(), fast.digest(),
+					"Digest mismatch for sample of length " + sample.length());
+		}
 	}
 }

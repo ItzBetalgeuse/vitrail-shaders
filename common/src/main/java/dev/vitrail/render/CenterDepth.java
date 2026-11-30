@@ -6,9 +6,7 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.ShaderSource;
@@ -21,7 +19,6 @@ import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import net.minecraft.client.renderer.BindGroupLayouts;
-import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.resources.Identifier;
 
 import java.util.Optional;
@@ -170,7 +167,6 @@ final class CenterDepth {
 	private boolean refused;
 
 	private TargetSurface[] texels;
-	private MappableRingBuffer factor;
 
 	/** Which of the two holds the value, which is the one the pack reads and the one this reads. */
 	private int current;
@@ -198,7 +194,7 @@ final class CenterDepth {
 	 * @param halfLife the pack's {@code centerDepthHalflife}, in deciseconds
 	 * @param seconds  the previous frame's duration
 	 */
-	void sample(CommandEncoder encoder, GpuDevice device, GpuBuffer quad, GpuTextureView opaque,
+	void sample(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad, GpuTextureView opaque,
 			float halfLife, float seconds) {
 		if (quad == null || opaque == null || !ensure()) {
 			return;
@@ -212,11 +208,9 @@ final class CenterDepth {
 		int into = 1 - this.current;
 		float blend = blend(halfLife, seconds);
 
-		// Written through the game's own builder rather than into the buffer by hand, which is what
-		// every other block of this engine does: one float is a layout too, and the two would drift.
-		this.factor.rotate();
-		try (GpuBufferSlice.MappedView view = this.factor.currentBuffer().map(false, true)) {
-			Std140Builder.intoBuffer(view.data()).putFloat(blend);
+		GpuBufferSlice uniform = FrameUniformRing.allocate(device, BLOCK_BYTES);
+		try (GpuBufferSlice.MappedView view = uniform.map(false, true)) {
+			view.data().putFloat(blend);
 		}
 
 		// Loaded rather than cleared: the draw covers the one texel, so a clear would be one more
@@ -225,8 +219,8 @@ final class CenterDepth {
 				Optional.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setUniform(UNIFORM_BLOCK, this.factor.currentBuffer());
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setUniform(UNIFORM_BLOCK, uniform);
+			pass.setVertexBuffer(0, quad);
 			// NEAREST on both, as Iris binds both: one is read at its own centre and the other is one
 			// texel wide, so there is nothing for a filter to average either way.
 			GraphicsApi.bindTexture(pass, SCENE, opaque,
@@ -267,11 +261,6 @@ final class CenterDepth {
 			this.texels = null;
 		}
 
-		if (this.factor != null) {
-			this.factor.close();
-			this.factor = null;
-		}
-
 		this.current = 0;
 		this.primed = false;
 	}
@@ -297,10 +286,6 @@ final class CenterDepth {
 			this.texels[0] = new TargetSurface("Vitrail centre depth", FORMAT, false, 1, 1);
 			this.texels[1] = new TargetSurface("Vitrail centre depth, the frame before", FORMAT,
 					false, 1, 1);
-			// Three buffers and a fence per turn, so a frame never writes over what the previous one
-			// is still being read for.
-			this.factor = new MappableRingBuffer(() -> LABEL,
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, BLOCK_BYTES);
 		} catch (GpuDeviceLossException e) {
 			throw e;
 		} catch (RuntimeException e) {

@@ -686,7 +686,7 @@ public final class TerrainDraw {
 
 			TerrainProgram program = this.programs.get(pass);
 			try {
-				if (program.prepare(device, null) == null) {
+				if (!program.readyForShadow(device)) {
 					// The line this step exists for. Nothing on screen can say it: the artefact lasts
 					// one frame, and a stage that never opens leaves no trace at all.
 					Vitrail.logger().warn("{} refused to prepare, so the shadow stage does not open: "

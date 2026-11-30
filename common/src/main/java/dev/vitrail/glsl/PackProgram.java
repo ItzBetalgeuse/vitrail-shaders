@@ -849,28 +849,6 @@ public final class PackProgram {
 	private record TargetPlanKey(SettingSet settings, String place) {
 	}
 
-	/**
-	 * What decides which elements a vertex stage reads: the unit, the mesh contract, the program
-	 * name and the volumes behind its samplers. The alpha test and the coverage mask are left out
-	 * because both act on the fragment stage alone, so two passes served by one file share the
-	 * answer whatever they discard at.
-	 */
-	private record ReadsKey(ExpandedUnit vertex, VertexInputs inputs, String program,
-			Map<String, VolumeAtlas> volumes) {
-	}
-
-	/**
-	 * {@link ProgramTranslator#reads}, once per opening for each vertex unit and contract. The
-	 * answer is a whole translation of the stage thrown away but for a set of names, and the
-	 * chunk passes asked it up to six times per place for three distinct answers.
-	 */
-	private static Set<String> reads(ShaderPackSource source, ExpandedUnit vertex,
-			VertexInputs inputs, AlphaTest alphaTest, boolean coverage, String program,
-			Map<String, VolumeAtlas> volumes) throws IOException {
-		return source.derived(new ReadsKey(vertex, inputs, program, volumes),
-				() -> ProgramTranslator.reads(vertex, inputs, alphaTest, coverage, program, volumes));
-	}
-
 	private static PackTextures cachedTextures(OpenedPack pack) throws IOException {
 		return pack.source().derived(new TexturesKey(pack.settings()),
 				() -> textures(pack.source(), pack.properties(), pack.options(), pack.settings()));
@@ -977,7 +955,6 @@ public final class PackProgram {
 		}
 
 		Map<TerrainPass, Served> served = new LinkedHashMap<>();
-		Set<String> reads = new LinkedHashSet<>();
 		for (TerrainPass pass : TerrainPass.values()) {
 			if (pass.shadow() && shadowOff) {
 				continue;
@@ -1000,8 +977,6 @@ public final class PackProgram {
 
 			AlphaTest alphaTest = pass.alphaTest(overrides, servedBy);
 			served.put(pass, new Served(path, units, alphaTest));
-			reads.addAll(reads(source, units.get(ProgramStage.VERTEX), inputs, alphaTest,
-					pass.covers(), pass.program(), textures.volumes()));
 		}
 
 		// Nothing to draw and therefore nothing to carry, which is not the same answer as a mesh
@@ -1011,20 +986,50 @@ public final class PackProgram {
 			return new Terrain(Map.of(), List.of());
 		}
 
-		List<String> carried = SodiumVertex.carried(reads);
-		Map<TerrainPass, Loaded> loaded = new LinkedHashMap<>();
 		List<Map.Entry<TerrainPass, Served>> entries = List.copyOf(served.entrySet());
 		Map<String, VolumeAtlas> volumes = textures.volumes();
-		List<ProgramTranslator.TranslatedProgram> programs = entries.size() > 1
+		List<ProgramTranslator.PreparedReads> preparedReads = entries.size() > 1
 				? entries.parallelStream()
-						.map(entry -> ProgramTranslator.translate(entry.getValue().units(), inputs,
-								carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+						.map(entry -> ProgramTranslator.readsWithStage(
+								entry.getValue().units().get(ProgramStage.VERTEX), inputs,
+								entry.getValue().alphaTest(), entry.getKey().covers(),
 								entry.getKey().program(), volumes))
 						.toList()
 				: entries.stream()
-						.map(entry -> ProgramTranslator.translate(entry.getValue().units(), inputs,
-								carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+						.map(entry -> ProgramTranslator.readsWithStage(
+								entry.getValue().units().get(ProgramStage.VERTEX), inputs,
+								entry.getValue().alphaTest(), entry.getKey().covers(),
 								entry.getKey().program(), volumes))
+						.toList();
+		Set<String> reads = new LinkedHashSet<>();
+		for (ProgramTranslator.PreparedReads one : preparedReads) {
+			reads.addAll(one.reads());
+		}
+
+		List<String> carried = SodiumVertex.carried(reads);
+		Map<TerrainPass, Loaded> loaded = new LinkedHashMap<>();
+		List<Integer> indices = new ArrayList<>(entries.size());
+		for (int i = 0; i < entries.size(); i++) {
+			indices.add(i);
+		}
+		List<ProgramTranslator.TranslatedProgram> programs = indices.size() > 1
+				? indices.parallelStream()
+						.map(i -> {
+							Map.Entry<TerrainPass, Served> entry = entries.get(i);
+							return ProgramTranslator.translate(entry.getValue().units(), inputs,
+									carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+									entry.getKey().program(), volumes,
+									preparedReads.get(i).vertexStage());
+						})
+						.toList()
+				: indices.stream()
+						.map(i -> {
+							Map.Entry<TerrainPass, Served> entry = entries.get(i);
+							return ProgramTranslator.translate(entry.getValue().units(), inputs,
+									carried, entry.getValue().alphaTest(), entry.getKey().covers(),
+									entry.getKey().program(), volumes,
+									preparedReads.get(i).vertexStage());
+						})
 						.toList();
 		for (int i = 0; i < entries.size(); i++) {
 			TerrainPass pass = entries.get(i).getKey();
@@ -1136,21 +1141,68 @@ public final class PackProgram {
 
 			AlphaTest alphaTest = overrides.getOrDefault(servedBy, element.alphaTest());
 			served.put(element.element(), new Served(path, units, alphaTest, element));
-			reads.addAll(reads(source, units.get(ProgramStage.VERTEX), element.inputs(), alphaTest,
-					element.coverage(), element.program(), textures.volumes()));
 		}
 
 		if (served.isEmpty()) {
 			return new Distant(Map.of(), List.of());
 		}
 
+		List<Map.Entry<String, Served>> entries = List.copyOf(served.entrySet());
+		Map<String, VolumeAtlas> volumes = textures.volumes();
+		List<ProgramTranslator.PreparedReads> preparedReads = entries.size() > 1
+				? entries.parallelStream()
+						.map(entry -> {
+							Served one = entry.getValue();
+							return ProgramTranslator.readsWithStage(
+									one.units().get(ProgramStage.VERTEX), one.element().inputs(),
+									one.alphaTest(), one.element().coverage(),
+									one.element().program(), volumes);
+						})
+						.toList()
+				: entries.stream()
+						.map(entry -> {
+							Served one = entry.getValue();
+							return ProgramTranslator.readsWithStage(
+									one.units().get(ProgramStage.VERTEX), one.element().inputs(),
+									one.alphaTest(), one.element().coverage(),
+									one.element().program(), volumes);
+						})
+						.toList();
+		for (ProgramTranslator.PreparedReads one : preparedReads) {
+			reads.addAll(one.reads());
+		}
+
 		List<String> carried = DistantVertex.carried(reads);
+		List<Integer> indices = new ArrayList<>(entries.size());
+		for (int i = 0; i < entries.size(); i++) {
+			indices.add(i);
+		}
+		List<ProgramTranslator.TranslatedProgram> programs = indices.size() > 1
+				? indices.parallelStream()
+						.map(i -> {
+							Served one = entries.get(i).getValue();
+							return ProgramTranslator.translate(one.units(), one.element().inputs(),
+									carried, one.alphaTest(), one.element().coverage(),
+									one.element().program(), volumes,
+									preparedReads.get(i).vertexStage());
+						})
+						.toList()
+				: indices.stream()
+						.map(i -> {
+							Served one = entries.get(i).getValue();
+							return ProgramTranslator.translate(one.units(), one.element().inputs(),
+									carried, one.alphaTest(), one.element().coverage(),
+									one.element().program(), volumes,
+									preparedReads.get(i).vertexStage());
+						})
+						.toList();
 		Map<String, Loaded> loaded = new LinkedHashMap<>();
-		served.forEach((key, one) -> loaded.put(key, bind(source.packName(), one.path(),
-				ProgramTranslator.translate(one.units(), one.element().inputs(), carried,
-						one.alphaTest(), one.element().coverage(), one.element().program(),
-						textures.volumes()),
-				targets, one.alphaTest(), textures)));
+		for (int i = 0; i < entries.size(); i++) {
+			String key = entries.get(i).getKey();
+			Served one = entries.get(i).getValue();
+			loaded.put(key, bind(source.packName(), one.path(), programs.get(i), targets,
+					one.alphaTest(), textures));
+		}
 
 		return new Distant(loaded, carried);
 	}
@@ -1245,9 +1297,13 @@ public final class PackProgram {
 		PackTextures textures = reading.textures();
 		ProgramResolver resolver = reading.resolver();
 
+		record SkyJob(String key, String path, Map<ProgramStage, ExpandedUnit> units,
+				SkyElement element) {
+		}
+
 		Map<String, Map<ProgramStage, ExpandedUnit>> expanded = new LinkedHashMap<>();
-		Map<String, Loaded> translated = new LinkedHashMap<>();
-		Map<String, Loaded> loaded = new LinkedHashMap<>();
+		Map<String, SkyJob> jobs = new LinkedHashMap<>();
+		List<Map.Entry<String, String>> elementKeys = new ArrayList<>();
 		for (SkyElement element : elements) {
 			Optional<ProgramResolver.Resolution> resolution =
 					resolver.lookup(place, element.program());
@@ -1265,15 +1321,34 @@ public final class PackProgram {
 				continue;
 			}
 
-			// No alpha test anywhere in the sky: the format has no line for one, and nothing the
-			// game draws there is cut out. The program the engine supplies uniforms for is the one
-			// the piece wanted, not the file that ended up serving it, as everywhere else.
-			translated.computeIfAbsent(element.translation(), _ -> bind(source.packName(), path,
-					ProgramTranslator.translate(units, VertexInputs.SKY, element.bound(),
-							AlphaTest.OFF, element.coverage(), element.program(),
-							textures.volumes()),
+			String key = element.translation();
+			jobs.putIfAbsent(key, new SkyJob(key, path, units, element));
+			elementKeys.add(Map.entry(element.element(), key));
+		}
+
+		List<SkyJob> jobList = List.copyOf(jobs.values());
+		Map<String, VolumeAtlas> volumes = textures.volumes();
+		List<ProgramTranslator.TranslatedProgram> programs = jobList.size() > 1
+				? jobList.parallelStream()
+						.map(job -> ProgramTranslator.translate(job.units(), VertexInputs.SKY,
+								job.element().bound(), AlphaTest.OFF, job.element().coverage(),
+								job.element().program(), volumes))
+						.toList()
+				: jobList.stream()
+						.map(job -> ProgramTranslator.translate(job.units(), VertexInputs.SKY,
+								job.element().bound(), AlphaTest.OFF, job.element().coverage(),
+								job.element().program(), volumes))
+						.toList();
+		Map<String, Loaded> translated = new LinkedHashMap<>();
+		for (int i = 0; i < jobList.size(); i++) {
+			SkyJob job = jobList.get(i);
+			translated.put(job.key(), bind(source.packName(), job.path(), programs.get(i),
 					targets, AlphaTest.OFF, textures));
-			loaded.put(element.element(), translated.get(element.translation()));
+		}
+
+		Map<String, Loaded> loaded = new LinkedHashMap<>();
+		for (Map.Entry<String, String> pair : elementKeys) {
+			loaded.put(pair.getKey(), translated.get(pair.getValue()));
 		}
 
 		return loaded;
@@ -1435,9 +1510,13 @@ public final class PackProgram {
 
 		Map<String, AlphaTest> overrides = properties.alphaTests(settings.globalDefines(options));
 
+		record GeometryJob(String key, String path, Map<ProgramStage, ExpandedUnit> units,
+				GeometryElement element, AlphaTest alphaTest) {
+		}
+
 		Map<String, Map<ProgramStage, ExpandedUnit>> expanded = new LinkedHashMap<>();
-		Map<String, Loaded> translated = new LinkedHashMap<>();
-		Map<String, Loaded> loaded = new LinkedHashMap<>();
+		Map<String, GeometryJob> jobs = new LinkedHashMap<>();
+		List<Map.Entry<String, String>> elementKeys = new ArrayList<>();
 		for (GeometryElement element : elements) {
 			Optional<ProgramResolver.Resolution> resolution =
 					resolver.lookup(place, element.program());
@@ -1460,58 +1539,37 @@ public final class PackProgram {
 			}
 
 			AlphaTest alphaTest = overrides.getOrDefault(servedBy, element.alphaTest());
-			// What two pieces have to agree on to be one translation, and the element is not part
-			// of it. The threshold is, because it is written into the fragment stage: two pieces of
-			// one program discarding at different alphas are two texts, and sharing one would draw
-			// a mob with the silhouette of whichever piece was translated first.
-			//
-			// The FILE and not the name asked for, which is the whole point of sharing: the two
-			// names of this family walk to one file wherever the fallback tree lands them on the
-			// same program, and keying by name would expand, translate and compile that file
-			// twice there, which is the one thing reading them all at once exists to avoid.
-			//
-			// A program NAME reaches the translation through two answers, and both are in the key
-			// while the name itself is not: LegacyGlsl.drawsEntities decides whether the entity
-			// uniforms are declared, and LegacyGlsl.bindsGameTransforms whether a read of
-			// gl_TextureMatrix[0] goes to the game's own block.
-			//
-			// A third answer, LegacyGlsl.readsDrawModelView, is NOT here and does not need to be:
-			// it differs from the second on the two shadow roots alone, and the shadow chain of
-			// ProgramFallbacks shares no name with the gbuffers one, so no file is ever asked for
-			// both ways and a key on the second already tells those two files apart.
-			//
-			// THE GLINT IS WHAT MAKES THEM TWO ANSWERS RATHER THAN ONE: its mesh carries no entity
-			// and its draw is still one the game prepared, so it is the first name asked for here
-			// that answers the two differently. The shape that would cost something is a pack
-			// shipping no gbuffers_armor_glint: it and gbuffers_entities then walk to one
-			// gbuffers_textured, one file serving both, and a key without this answer would hand
-			// whichever was translated second the other one's uniforms without a word. Both are
-			// written out all the same rather than left to the two lines below to imply, because
-			// what saves that case today is that the glint is also the only element carrying its
-			// format and its threshold, and neither of those is a fact about the uniforms.
-			//
-			// The format is in the key for the same reason and a harder one: it decides which
-			// names the vertex head declares as inputs, and two stages built from one text against
-			// two formats are two different modules.
-			//
-			// The mask is in the key as well, and it is the one answer here that is not a fact
-			// about the text: two pieces of one file are two texts as soon as one of them writes
-			// the mask, because the mask is an output the other one's pipeline carries no state
-			// for, and one module cannot be right for both.
-			//
-			// The bound elements are in it BESIDE the format, and the text is why: its eight
-			// pipelines share one VertexInputs and bind four formats, so a key on the contract
-			// alone would hand a name plate's background the module built for a glyph, which
-			// declares a texture coordinate the background's buffer has not got.
 			VertexInputs inputs = element.inputs();
 			String key = path + "|" + alphaTest + "|" + LegacyGlsl.drawsEntities(element.program())
 					+ "|" + LegacyGlsl.bindsGameTransforms(element.program()) + "|" + inputs
 					+ "|" + String.join(",", element.bound()) + "|" + element.coverage();
-			translated.computeIfAbsent(key, _ -> bind(source.packName(), path,
-					ProgramTranslator.translate(units, inputs, element.bound(), alphaTest,
-							element.coverage(), element.program(), textures.volumes()),
-					targets, alphaTest, textures));
-			loaded.put(element.element(), translated.get(key));
+			jobs.putIfAbsent(key, new GeometryJob(key, path, units, element, alphaTest));
+			elementKeys.add(Map.entry(element.element(), key));
+		}
+
+		List<GeometryJob> jobList = List.copyOf(jobs.values());
+		Map<String, VolumeAtlas> volumes = textures.volumes();
+		List<ProgramTranslator.TranslatedProgram> programs = jobList.size() > 1
+				? jobList.parallelStream()
+						.map(job -> ProgramTranslator.translate(job.units(), job.element().inputs(),
+								job.element().bound(), job.alphaTest(), job.element().coverage(),
+								job.element().program(), volumes))
+						.toList()
+				: jobList.stream()
+						.map(job -> ProgramTranslator.translate(job.units(), job.element().inputs(),
+								job.element().bound(), job.alphaTest(), job.element().coverage(),
+								job.element().program(), volumes))
+						.toList();
+		Map<String, Loaded> translated = new LinkedHashMap<>();
+		for (int i = 0; i < jobList.size(); i++) {
+			GeometryJob job = jobList.get(i);
+			translated.put(job.key(), bind(source.packName(), job.path(), programs.get(i),
+					targets, job.alphaTest(), textures));
+		}
+
+		Map<String, Loaded> loaded = new LinkedHashMap<>();
+		for (Map.Entry<String, String> pair : elementKeys) {
+			loaded.put(pair.getKey(), translated.get(pair.getValue()));
 		}
 
 		return loaded;

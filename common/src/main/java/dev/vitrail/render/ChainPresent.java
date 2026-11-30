@@ -6,7 +6,7 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -164,7 +164,7 @@ final class ChainPresent {
 	 * @return false when the target or the quad is missing, which is a frame in the middle of a
 	 *         resize. The screen then keeps the world the game drew under the chain
 	 */
-	boolean draw(CommandEncoder encoder, GpuBuffer quad, GpuTextureView into, ColorTargets targets) {
+	boolean draw(CommandEncoder encoder, GpuBufferSlice quad, GpuTextureView into, ColorTargets targets) {
 		GpuTextureView view = targets.view(this.from.target(), this.from.side());
 		if (quad == null || into == null || view == null) {
 			return false;
@@ -173,7 +173,7 @@ final class ChainPresent {
 		try (RenderPass pass = encoder.createRenderPass(() -> LABEL, into, Optional.empty())) {
 			GraphicsApi.setPipeline(pass, this.pipeline);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			// NEAREST, the target being the size of the screen: one texel is one pixel and the
 			// value wanted is the one the chain wrote, not a blend of it with its neighbour.
 			GraphicsApi.bindTexture(pass, SAMPLER, view,

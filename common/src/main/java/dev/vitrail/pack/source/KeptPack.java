@@ -1,6 +1,7 @@
 package dev.vitrail.pack.source;
 
 import dev.vitrail.pack.option.EngineDefines;
+import dev.vitrail.pack.option.OptionIndex;
 import dev.vitrail.pack.option.OptionValue;
 import dev.vitrail.pack.option.SettingSet;
 import dev.vitrail.Vitrail;
@@ -111,13 +112,13 @@ final class KeptPack {
 	 * The pack opened, from the opening already held where every input it depends on still answers
 	 * the same, and freshly otherwise.
 	 */
-	static OpenedPack open(Path packPath, Map<String, OptionValue> chosen, String profile)
-			throws IOException {
+	static OpenedPack open(Path packPath, Map<String, OptionValue> chosen, String profile,
+			OptionIndex preOptions, ShaderProperties preProperties) throws IOException {
 		if (!ENABLED) {
 			Vitrail.logger().info("Pack opened afresh: kept openings are off, "
 					+ "property=vitrail.keepPackOpen");
 
-			return OpenedPack.open(packPath, chosen, profile);
+			return OpenedPack.open(packPath, chosen, profile, preOptions, preProperties);
 		}
 
 		Key wanted = Key.of(packPath, chosen, profile);
@@ -135,7 +136,7 @@ final class KeptPack {
 
 		// Opened before the one held is let go, so that a pack that cannot be read leaves the
 		// session with the opening it had rather than with none.
-		OpenedPack opened = OpenedPack.open(packPath, chosen, profile);
+		OpenedPack opened = OpenedPack.open(packPath, chosen, profile, preOptions, preProperties);
 		Vitrail.logger().info("Pack opened afresh: {}, property=vitrail.keepPackOpen",
 				why(standing, print, wanted));
 		held = print == null ? null : new Held(opened, wanted, print);

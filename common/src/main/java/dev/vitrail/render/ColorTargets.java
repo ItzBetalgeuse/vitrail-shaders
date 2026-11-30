@@ -21,9 +21,6 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.systems.CommandEncoder;
-import com.mojang.blaze3d.systems.GpuDevice;
-import com.mojang.blaze3d.systems.RenderPass;
-import com.mojang.blaze3d.systems.RenderPassDescriptor;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuTexture;
@@ -132,20 +129,6 @@ final class ColorTargets {
 
 	/** Past this much the log says so once. Refusing to allocate would trade a stutter for a black screen. */
 	private static final long LOUD_BYTES = 512L * 1024L * 1024L;
-
-	/**
-	 * What to assume a pass can carry before there is a device to ask. Eight is what a pack's own
-	 * draw buffers already use.
-	 */
-	private static final int ASSUMED_COLOR_ATTACHMENTS = 8;
-
-	/**
-	 * What the census files this pass under, and it says COLOUR because the shadow map empties its
-	 * own the same way under a name of its own. One name over both read as two colour flushes in a
-	 * frame that had paid one of each, and a count that stands for two things at once sends whoever
-	 * reads it hunting a fault that is not there.
-	 */
-	private static final String CLEAR_LABEL = "Vitrail pending colour clears";
 
 	/**
 	 * What one sampler is handed for a texture the pack ships: the image, and how the pack asked for
@@ -662,75 +645,41 @@ final class ColorTargets {
 		return !this.pendingClears.isEmpty();
 	}
 
-	/** One surface still owed its emptying, and the colour it is owed. */
-	private record Pending(GpuTextureView view, Vector4fc colour) {
-	}
+	/** Scratch lists reused by {@link #flushPending} so per-frame flushes allocate nothing. */
+	private final List<GpuTexture> pendingClearTextures = new ArrayList<>();
+	private final List<Vector4fc> pendingClearColours = new ArrayList<>();
 
 	/**
-	 * Empties every colour target still owed it. A pass about to open never finds its own targets
-	 * here: it took theirs through {@code takeClear} while building its descriptor, so what is left
-	 * is owed by surfaces nothing this frame is attaching.
-	 * <p>
-	 * <strong>Everything at once, and that is the point.</strong> Clearing only what one program
-	 * samples left the rest pending, so the next program that needed one opened another pass for
-	 * it, and a pass opened here ENDS THE GEOMETRY HOLD: the run of programs writing the same
-	 * images that this engine works to keep in a single pass is cut at every one of those. Measured
-	 * on Complementary Reimagined, a frame paid two of these passes and the entity family opened
-	 * four to six passes where the terrain, which meets none of them, opened two.
-	 * <p>
-	 * The trade is paid by the target a LATER pass of the same frame writes: it used to keep its
-	 * debt and ride that pass's load-op for free, and it is now emptied here, a full-surface write
-	 * ahead of one more. Fewer passes, more cleared texels, and the frame comes out ahead because
-	 * a pass is a GPU stop while a clear is bandwidth.
-	 * <p>
-	 * Doing them together also puts the emptying back where it was before it was deferred, at the
-	 * head of the frame rather than scattered through it, which is the order the rest of this class
-	 * was written against.
-	 * <p>
-	 * Encoded as one empty pass per size, load-op clear, which is {@code glClear} as the FBO is
-	 * bound. One {@code clearColorTexture} apiece would each be a GPU stop of its own.
+	 * Empties every colour target still owed it as a single batched transfer clear with one narrow
+	 * trailing barrier, avoiding empty Vulkan render passes. A pass about to open never finds its
+	 * own targets here: it took theirs through {@code takeClear} while building its descriptor, so
+	 * what is left is owed by surfaces nothing this frame is attaching.
 	 */
 	void flushPending(CommandEncoder encoder) {
 		if (this.pendingClears.isEmpty()) {
 			return;
 		}
 
-		List<Pending> pending = new ArrayList<>();
-		collectPending(this.coverage, pending);
+		this.pendingClearTextures.clear();
+		this.pendingClearColours.clear();
+		collectPending(this.coverage);
 		for (TargetSurface surface : this.mainSide) {
-			collectPending(surface, pending);
+			collectPending(surface);
 		}
 
 		for (TargetSurface surface : this.altSide) {
-			collectPending(surface, pending);
+			collectPending(surface);
 		}
 
-		if (pending.isEmpty()) {
+		if (this.pendingClearTextures.isEmpty()) {
 			return;
 		}
 
-		LinkedHashMap<Long, List<Pending>> bySize = new LinkedHashMap<>();
-		for (Pending one : pending) {
-			GpuTexture texture = one.view().texture();
-			long key = ((long) texture.getWidth(0) << 32) | (texture.getHeight(0) & 0xFFFFFFFFL);
-			bySize.computeIfAbsent(key, ignored -> new ArrayList<>()).add(one);
-		}
-
-		int perPass = maxColorAttachments();
-		for (List<Pending> group : bySize.values()) {
-			int width = group.get(0).view().texture().getWidth(0);
-			int height = group.get(0).view().texture().getHeight(0);
-			for (int from = 0; from < group.size(); from += perPass) {
-				int to = Math.min(from + perPass, group.size());
-				PassDescriptor descriptor = PassDescriptor.create(() -> CLEAR_LABEL);
-				for (int index = from; index < to; index++) {
-					Pending one = group.get(index);
-					descriptor.withColorAttachment(one.view(), Optional.of(one.colour()));
-				}
-
-				descriptor.withRenderArea(new RenderPass.RenderArea(0, 0, width, height));
-				encoder.createRenderPass(descriptor.build()).close();
-			}
+		try {
+			BatchTransfers.clearAll(encoder, this.pendingClearTextures, this.pendingClearColours);
+		} finally {
+			this.pendingClearTextures.clear();
+			this.pendingClearColours.clear();
 		}
 	}
 
@@ -738,7 +687,7 @@ final class ColorTargets {
 	 * Takes this surface's owed emptying. Silent on a surface that is not there or owes nothing,
 	 * which is the ordinary case for most of them.
 	 */
-	private void collectPending(TargetSurface surface, List<Pending> into) {
+	private void collectPending(TargetSurface surface) {
 		GpuTexture texture = surface == null ? null : surface.texture();
 		if (texture == null) {
 			return;
@@ -746,24 +695,9 @@ final class ColorTargets {
 
 		Vector4fc colour = this.pendingClears.remove(texture);
 		if (colour != null) {
-			into.add(new Pending(surface.view(), colour));
+			this.pendingClearTextures.add(texture);
+			this.pendingClearColours.add(colour);
 		}
-	}
-
-	/**
-	 * How many colour attachments one pass may carry, asked of the device rather than assumed.
-	 * <p>
-	 * The Vulkan minimum a driver has to offer is four, not eight, and the count that matters here
-	 * is whatever this device reports: a pass built with more attachments than it allows is not a
-	 * slow pass, it is an invalid one. Asked per call rather than held, because the only cost is a
-	 * record field and a device can be replaced under this class.
-	 */
-	private static int maxColorAttachments() {
-		GpuDevice device = RenderSystem.tryGetDevice();
-
-		return device == null
-				? ASSUMED_COLOR_ATTACHMENTS
-				: Math.max(1, device.getDeviceInfo().limits().maxColorAttachments());
 	}
 
 	/**

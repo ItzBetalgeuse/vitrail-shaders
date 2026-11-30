@@ -6,8 +6,7 @@ import dev.vitrail.uniform.UniformCatalog;
 import dev.vitrail.uniform.UniformSink;
 import dev.vitrail.uniform.WorldState;
 
-import com.mojang.blaze3d.buffers.Std140Builder;
-
+import java.nio.ByteBuffer;
 import java.util.List;
 
 /**
@@ -50,7 +49,7 @@ final class PackUniforms {
 		return this.block.unanswered();
 	}
 
-	void write(Std140Builder into, WorldState world) {
+	void write(ByteBuffer into, WorldState world) {
 		this.block.write(this.sink.reset(into), world);
 	}
 

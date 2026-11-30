@@ -43,7 +43,17 @@ public record OpenedPack(Path packPath, ShaderPackSource source, OptionIndex opt
 	 */
 	public static OpenedPack openKept(Path packPath, Map<String, OptionValue> chosen, String profile)
 			throws IOException {
-		return KeptPack.open(packPath, chosen, profile);
+		return KeptPack.open(packPath, chosen, profile, null, null);
+	}
+
+	/**
+	 * Like {@link #openKept(Path, Map, String)}, reusing an immutable {@link OptionIndex} and
+	 * {@link ShaderProperties} already read from the same pack during this load when the kept
+	 * opening misses.
+	 */
+	public static OpenedPack openKept(Path packPath, Map<String, OptionValue> chosen, String profile,
+			OptionIndex preOptions, ShaderProperties preProperties) throws IOException {
+		return KeptPack.open(packPath, chosen, profile, preOptions, preProperties);
 	}
 
 	/**
@@ -61,10 +71,20 @@ public record OpenedPack(Path packPath, ShaderPackSource source, OptionIndex opt
 	 */
 	public static OpenedPack open(Path packPath, Map<String, OptionValue> chosen, String profile)
 			throws IOException {
+		return open(packPath, chosen, profile, null, null);
+	}
+
+	/**
+	 * Opens the pack, reusing any non-null precomputed {@code preOptions} and {@code preProperties}
+	 * instead of rescanning the archive's source files and reparsing {@code shaders.properties}.
+	 */
+	public static OpenedPack open(Path packPath, Map<String, OptionValue> chosen, String profile,
+			OptionIndex preOptions, ShaderProperties preProperties) throws IOException {
 		ShaderPackSource source = ShaderPackSource.open(packPath);
 		try {
-			OptionIndex options = source.options();
-			ShaderProperties properties = ShaderProperties.parse(source);
+			OptionIndex options = preOptions != null ? preOptions : source.options();
+			ShaderProperties properties = preProperties != null
+					? preProperties : ShaderProperties.parse(source);
 			Map<String, OptionValue> fromProfile =
 					profile.isEmpty() ? Map.of() : properties.expandProfile(profile);
 			SettingSet settings =
@@ -77,6 +97,17 @@ public record OpenedPack(Path packPath, ShaderPackSource source, OptionIndex opt
 			source.close();
 			throw e;
 		}
+	}
+
+	/**
+	 * Opens a dedicated {@link ShaderPackSource} handle for a background worker while reusing the
+	 * immutable {@link OptionIndex}, {@link ShaderProperties}, and {@link SettingSet} already built
+	 * for the owning chain.
+	 */
+	public static OpenedPack openWith(Path packPath, OptionIndex options,
+			ShaderProperties properties, SettingSet settings) throws IOException {
+		ShaderPackSource source = ShaderPackSource.open(packPath);
+		return new OpenedPack(packPath, source, options, properties, settings);
 	}
 
 	/**

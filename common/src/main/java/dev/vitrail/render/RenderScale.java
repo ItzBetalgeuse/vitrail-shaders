@@ -9,6 +9,7 @@ import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -436,6 +437,7 @@ public final class RenderScale {
 	private static TargetSurface upscaled;
 
 	private static GpuBuffer quad;
+	private static GpuBufferSlice quadSlice;
 
 	/**
 	 * The temporal probe, which is nothing at all unless it was asked for on the command line. Held
@@ -639,6 +641,7 @@ public final class RenderScale {
 		if (quad != null) {
 			quad.close();
 			quad = null;
+			quadSlice = null;
 		}
 	}
 
@@ -794,7 +797,7 @@ public final class RenderScale {
 		try (RenderPass pass = encoder.createRenderPass(() -> label, into, Optional.empty())) {
 			GraphicsApi.setPipeline(pass, pipeline);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad(device).slice());
+			pass.setVertexBuffer(0, quad(device));
 			GraphicsApi.bindTexture(pass, SAMPLER, from,
 					RenderSystem.getSamplerCache().getClampToEdge(filter));
 			pass.draw(VERTICES, 1, 0, 0);
@@ -817,15 +820,16 @@ public final class RenderScale {
 				.build();
 	}
 
-	private static GpuBuffer quad(GpuDevice device) {
+	private static GpuBufferSlice quad(GpuDevice device) {
 		if (quad == null) {
 			ByteBuffer vertices = ByteBuffer.allocateDirect(QUAD.length * Float.BYTES)
 					.order(ByteOrder.nativeOrder());
 			vertices.asFloatBuffer().put(QUAD);
 			quad = device.createBuffer(() -> "Vitrail upscale quad",
 					GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST, vertices);
+			quadSlice = quad.slice();
 		}
 
-		return quad;
+		return quadSlice;
 	}
 }

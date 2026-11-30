@@ -7,7 +7,7 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.BlendFunction;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -301,7 +301,7 @@ final class FeatureLayer {
 	 * Left owed instead, the layer would land on the LAST frame's texels, and the deferred flush
 	 * that later settles every remaining debt would erase the composition it sits under.
 	 */
-	void compose(CommandEncoder encoder, GpuBuffer quad, GpuTextureView into,
+	void compose(CommandEncoder encoder, GpuBufferSlice quad, GpuTextureView into,
 			Optional<Vector4fc> clear) {
 		if (this.layer == null || quad == null || into == null) {
 			return;
@@ -310,7 +310,7 @@ final class FeatureLayer {
 		try (RenderPass pass = encoder.createRenderPass(() -> LABEL, into, clear)) {
 			GraphicsApi.setPipeline(pass, this.pipeline);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			GraphicsApi.bindTexture(pass, SAMPLER, this.layer.getColorTextureView(),
 					RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
 			pass.draw(VERTICES, 1, 0, 0);

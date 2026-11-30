@@ -6,7 +6,7 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.ShaderSource;
@@ -364,7 +364,7 @@ final class PackDepth {
 	 * @param live the game's depth as it stands, which the caller has to take before anything
 	 *             translucent is drawn
 	 */
-	boolean takeOpaque(CommandEncoder encoder, GpuDevice device, GpuBuffer quad, GpuTextureView live,
+	boolean takeOpaque(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad, GpuTextureView live,
 			int width, int height) {
 		if (!ensure(width, height) || !fill(encoder, device, quad, live, this.opaque)) {
 			return false;
@@ -380,7 +380,7 @@ final class PackDepth {
 	 * included, which the pack reads as {@code depthtex0} from the composites on. Must run on the
 	 * render thread and outside any render pass.
 	 */
-	boolean takeScene(CommandEncoder encoder, GpuDevice device, GpuBuffer quad, GpuTextureView live,
+	boolean takeScene(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad, GpuTextureView live,
 			int width, int height) {
 		if (!ensure(width, height) || !fill(encoder, device, quad, live, this.scene)) {
 			return false;
@@ -404,7 +404,7 @@ final class PackDepth {
 	 * @param live the game's depth as it stands, with the world's opaque features in it and the hand
 	 *             not yet
 	 */
-	boolean takePreHand(CommandEncoder encoder, GpuDevice device, GpuBuffer quad, GpuTextureView live,
+	boolean takePreHand(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad, GpuTextureView live,
 			int width, int height) {
 		if (!ensure(width, height) || !ensurePreHand(width, height)
 				|| !fill(encoder, device, quad, live, this.preHand)) {
@@ -429,7 +429,7 @@ final class PackDepth {
 	 * @param distant the far terrain's own depth image, reversed like the game's, with its opaque
 	 *                half in it and its water not yet
 	 */
-	boolean takeDistantOpaque(CommandEncoder encoder, GpuDevice device, GpuBuffer quad,
+	boolean takeDistantOpaque(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad,
 			GpuTextureView distant, int width, int height) {
 		if (!ensureDistant(width, height) || !fill(encoder, device, quad, distant, this.distantOpaque)) {
 			return false;
@@ -446,7 +446,7 @@ final class PackDepth {
 	 * {@code dhDepthTex0} from the composites on. Must run on the render thread and outside any
 	 * render pass, and only on the frames the pack really drew the far terrain, like the take above.
 	 */
-	boolean takeDistantScene(CommandEncoder encoder, GpuDevice device, GpuBuffer quad,
+	boolean takeDistantScene(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad,
 			GpuTextureView blended, GpuTextureView carried, GpuTextureView pure, int width,
 			int height) {
 		if (!ensureDistant(width, height)) {
@@ -934,7 +934,7 @@ final class PackDepth {
 	 * Draws one image from the depth as it stands. Opens a render pass of its own, so it must not be
 	 * called while another one is recording; the copy it replaces had the same rule.
 	 */
-	private boolean fill(CommandEncoder encoder, GpuDevice device, GpuBuffer quad,
+	private boolean fill(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad,
 			GpuTextureView live, TargetSurface into) {
 		if (quad == null || live == null || into == null) {
 			return false;
@@ -950,7 +950,7 @@ final class PackDepth {
 		try (RenderPass pass = encoder.createRenderPass(() -> LABEL, into.view(), Optional.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			// NEAREST, and it is what makes this a rewrite of the value and not of the image: one
 			// destination texel covers one source texel, so what a pack fetches here is what it would
 			// have fetched from the depth itself.
@@ -967,7 +967,7 @@ final class PackDepth {
 	 * Falls back on the pure image alone where the three image pipeline will not compile, which
 	 * costs the water rather than the whole name.
 	 */
-	private boolean fillDistant(CommandEncoder encoder, GpuDevice device, GpuBuffer quad,
+	private boolean fillDistant(CommandEncoder encoder, GpuDevice device, GpuBufferSlice quad,
 			GpuTextureView blended, GpuTextureView carried, GpuTextureView pure) {
 		if (quad == null || this.distantScene == null) {
 			return false;
@@ -982,7 +982,7 @@ final class PackDepth {
 				this.distantScene.view(), Optional.empty())) {
 			GraphicsApi.setPipeline(pass, compiled);
 			RenderSystem.bindDefaultUniforms(pass);
-			pass.setVertexBuffer(0, quad.slice());
+			pass.setVertexBuffer(0, quad);
 			GraphicsApi.bindTexture(pass, BLENDED, blended,
 					RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
 			GraphicsApi.bindTexture(pass, CARRIED, carried,

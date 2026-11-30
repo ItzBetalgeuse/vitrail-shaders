@@ -28,9 +28,7 @@ import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.platform.CompareOp;
-import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
 import com.mojang.blaze3d.pipeline.BlendFunction;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
@@ -52,7 +50,6 @@ import com.mojang.blaze3d.vertex.VertexFormatElement;
 import com.mojang.blaze3d.vulkan.VulkanRenderPipeline;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BindGroupLayouts;
-import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.resources.Identifier;
 
 import org.joml.Matrix4fc;
@@ -241,7 +238,6 @@ final class GeometryProgram {
 
 	/** Frame counter and ring buffer slot of the last uniform block write, plus override flag. */
 	private int blockWrittenFrame = -1;
-	private GpuBuffer blockWrittenBuffer;
 	private boolean blockHadOverrides;
 
 	/** The draw-scoped albedo view and sampler last bound into {@link #settledIn}. */
@@ -356,7 +352,6 @@ final class GeometryProgram {
 	private final String path;
 
 	/** Labels for the debugger, built from the family so that two of them are never one name. */
-	private final Supplier<String> blockLabel;
 	private final Supplier<String> passLabel;
 	private final Supplier<String> shadowLabel;
 
@@ -444,6 +439,7 @@ final class GeometryProgram {
 	 */
 	private final Sampled[] following;
 	private final Sampled[] settledOnce;
+	private final Sampled[] colourImages;
 	private final RenderPipeline pipeline;
 	private final ShaderSource source;
 
@@ -461,14 +457,8 @@ final class GeometryProgram {
 	 */
 	private final boolean gameTransforms;
 
-	private MappableRingBuffer block;
-
-	/** The whole block as one slice, and the buffer it was cut from. See {@link #blockSlice}. */
+	/** This frame's slice inside {@link FrameUniformRing}, populated by {@link #writeBlock}. */
 	private GpuBufferSlice blockSlice;
-
-	private GpuBuffer blockSliceOf;
-
-	private int blockSliceBytes;
 
 	/**
 	 * The device's one-texel constants, for a sprite the resource pack ships nothing for and for
@@ -492,8 +482,10 @@ final class GeometryProgram {
 	private GpuSampler atlasSampler;
 	private boolean announced;
 	private boolean drew;
-	private boolean broken;
-	private boolean compiled;
+	private volatile boolean broken;
+	private volatile boolean compiled;
+	private volatile int compiledEpoch = -1;
+	private volatile GpuDevice compiledDevice;
 
 	/** Whether the colour image this program stores into was already said to be unwritable. */
 	private boolean saidUnwritable;
@@ -507,7 +499,7 @@ final class GeometryProgram {
 	 * take itself. Written and cleared under this program's monitor, on whichever side gets there
 	 * first.
 	 */
-	private AheadCompiler.Ahead ahead;
+	private volatile AheadCompiler.Ahead ahead;
 
 	/**
 	 * Set by {@link #discardAhead()} when the chain released before anything drew this program:
@@ -548,7 +540,6 @@ final class GeometryProgram {
 		this.pass = pass;
 		this.path = loaded.path();
 		this.gameTransforms = loaded.readsGameTransforms();
-		this.blockLabel = () -> "Vitrail " + pass.family() + " OfGlobals";
 		String passName = "Vitrail " + pass.family();
 		String shadowName = "Vitrail shadow " + pass.family();
 		this.passLabel = () -> passName;
@@ -723,6 +714,9 @@ final class GeometryProgram {
 		this.following = Arrays.stream(this.bound).filter(Sampled::followsTheImage)
 				.toArray(Sampled[]::new);
 		this.settledOnce = Arrays.stream(this.bound).filter(one -> !one.followsTheImage())
+				.toArray(Sampled[]::new);
+		this.colourImages = Arrays.stream(this.bound)
+				.filter(one -> one.binding.kind() == SamplerPlan.Kind.COLOUR_IMAGE)
 				.toArray(Sampled[]::new);
 		this.readWhileWritten = readWhileWritten(targets);
 		for (Sampled one : this.bound) {
@@ -1021,10 +1015,9 @@ final class GeometryProgram {
 		}
 
 		// Creating a texture or clearing one records into the command buffer a pass would be
-		// recording into. The hold has to end first; after that this program's block exists and
-		// the next prepare of it can run while the next geometry program keeps that pass open.
-		if (this.block == null || !ConstantTextures.ready()) {
-			GeometryHold.flush(() -> "a program building or clearing its block");
+		// recording into. The hold has to end first.
+		if (!ConstantTextures.ready()) {
+			GeometryHold.flush(() -> "a program clearing its constants");
 		}
 
 		if (!compile(device)) {
@@ -1048,10 +1041,6 @@ final class GeometryProgram {
 
 		this.atlas = atlas;
 		ensureConstants(device);
-		if (this.block == null) {
-			this.block = new MappableRingBuffer(this.blockLabel,
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, blockBytes());
-		}
 
 		// After the constants and never before them: what a name with no image is answered with is a
 		// view of one of those textures, and this is the call that settles those answers again
@@ -1073,12 +1062,10 @@ final class GeometryProgram {
 		boolean hasOverrides = modelView != null || bob != null || passColour != null
 				|| projection != null;
 		int frame = this.values.world().frameCounter();
-		GpuBuffer current = this.block.currentBuffer();
-		if (this.blockWrittenFrame != frame || this.blockWrittenBuffer != current
+		if (this.blockWrittenFrame != frame || this.blockSlice == null
 				|| this.blockHadOverrides || hasOverrides) {
-			writeBlock();
+			writeBlock(device);
 			this.blockWrittenFrame = frame;
-			this.blockWrittenBuffer = current;
 			this.blockHadOverrides = hasOverrides;
 		}
 
@@ -1086,27 +1073,93 @@ final class GeometryProgram {
 	}
 
 	/**
-	 * Compiles the pipeline into the device cache, with no atlas, no block and no log line.
-	 * <p>
-	 * {@link #prepare} still does the rest at the first real draw. {@code precompilePipeline} is a
-	 * computeIfAbsent: after a resource reload emptied the cache this compiles again, and while the
-	 * cache holds it this is a lookup.
-	 *
-	 * @return false when the program will never be drawn
+	 * Verifies that this shadow program can be prepared and bound before the shadow stage opens,
+	 * without resolving pass samplers or writing the uniform block twice.
 	 */
-	synchronized boolean compile(GpuDevice device) {
+	boolean readyForShadow(GpuDevice device) {
 		if (this.broken) {
 			return false;
 		}
 
-		// NOT short-circuited on the flag below, which only says shaderc has been paid once.
-		// Every resource reload empties the device cache under a running session, and what
-		// lowers that flag is the chain noticing its own head recompiled, which happens later in
-		// the frame than the sky, the first thing the world draws. A program trusting the flag
-		// hands back a pipeline the cache no longer holds, and setPipeline compiles it from the
-		// game's shader sources, which carry no line of this pack: an invalid pipeline, and the
-		// frame throws by name in the middle of the sky. The call below is a computeIfAbsent, so
-		// it costs a lookup for as long as the cache holds the key.
+		if (this.pass.shadow() && this.shadow.depth() == null) {
+			return false;
+		}
+
+		if (!ConstantTextures.ready()) {
+			GeometryHold.flush(() -> "a program clearing its constants");
+		}
+
+		if (!compile(device)) {
+			return false;
+		}
+
+		if (this.unusableViews == null) {
+			this.unusableViews = StorageImages.unusableViews(this.samplers);
+			if (!this.unusableViews.isEmpty()) {
+				Vitrail.logger().warn("{} reads {} through a view this device cannot sample and "
+						+ "store in that format, so the game's own shader draws this pass", this.path,
+						this.unusableViews);
+			}
+		}
+
+		if (!this.unusableViews.isEmpty()) {
+			return false;
+		}
+
+		ensureConstants(device);
+
+		for (Sampled one : this.colourImages) {
+			if (colourImage(one.binding) == null) {
+				if (!this.saidUnwritable) {
+					this.saidUnwritable = true;
+					Vitrail.logger().warn("{} stores into {}, which was not created writable: this "
+							+ "device makes no storage image of its format, or only a vertex stage "
+							+ "names it, so the game's own shader draws this pass", this.path,
+							one.name);
+				}
+
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Compiles the pipeline into the device cache, with no atlas, no block and no log line.
+	 * <p>
+	 * {@link #prepare} still does the rest at the first real draw. Once compiled for the current
+	 * device and pipeline cache epoch (with no ahead-compiled pipeline waiting to be adopted), this
+	 * returns immediately without acquiring the monitor or querying the pipeline cache map. Any
+	 * resource reload advances {@link GraphicsApi#pipelineCacheEpoch()}, forcing a single
+	 * re-check on the next draw.
+	 *
+	 * @return false when the program will never be drawn
+	 */
+	boolean compile(GpuDevice device) {
+		if (this.broken) {
+			return false;
+		}
+
+		int epoch = GraphicsApi.pipelineCacheEpoch();
+		if (this.compiled && this.ahead == null && this.compiledDevice == device
+				&& this.compiledEpoch == epoch) {
+			return true;
+		}
+
+		return compileSlow(device);
+	}
+
+	private synchronized boolean compileSlow(GpuDevice device) {
+		if (this.broken) {
+			return false;
+		}
+
+		int epoch = GraphicsApi.pipelineCacheEpoch();
+		if (this.compiled && this.ahead == null && this.compiledDevice == device
+				&& this.compiledEpoch == epoch) {
+			return true;
+		}
 
 		// What the worker finished is handed to the cache here, on the render thread, and the
 		// precompile below finds it as a lookup. A cache that already holds the key kept a copy
@@ -1134,6 +1187,8 @@ final class GeometryProgram {
 			return false;
 		}
 
+		this.compiledDevice = device;
+		this.compiledEpoch = GraphicsApi.pipelineCacheEpoch();
 		this.compiled = true;
 
 		return true;
@@ -1310,8 +1365,9 @@ final class GeometryProgram {
 	/**
 	 * A resource reload emptied the device cache, so the next {@link #compile} has to pay again.
 	 */
-	void forgetCompiled() {
+	synchronized void forgetCompiled() {
 		this.compiled = false;
+		this.compiledEpoch = -1;
 	}
 
 	/**
@@ -1884,15 +1940,11 @@ final class GeometryProgram {
 		return this.shadowArea;
 	}
 
-	/** Rotates the ring buffer when this program wrote to it during the frame. */
+	/** Resets per-frame uniform tracking after {@link FrameUniformRing#rotate()} advances the ring. */
 	void rotate() {
-		boolean wrote = this.blockWrittenBuffer != null;
 		this.blockWrittenFrame = -1;
-		this.blockWrittenBuffer = null;
+		this.blockSlice = null;
 		this.blockHadOverrides = false;
-		if (wrote && this.block != null) {
-			this.block.rotate();
-		}
 	}
 
 	/** This program's block as {@code name = value} text, for the decoded dump. */
@@ -1916,22 +1968,13 @@ final class GeometryProgram {
 	}
 
 	void release() {
-		if (this.block != null) {
-			this.block.close();
-			this.block = null;
-		}
-
-		// With the ring and not after it: a slice outliving the buffer it names is memory that reads
-		// as valid.
 		this.blockSlice = null;
-		this.blockSliceOf = null;
 
 		// The reference is dropped, the textures are not: they are the device's, not this
 		// program's, and re-clearing them once per program was about ninety of the standalone
 		// clears a reload frame paid.
 		this.constants = null;
 		this.blockWrittenFrame = -1;
-		this.blockWrittenBuffer = null;
 		this.blockHadOverrides = false;
 		this.settledAtlas = null;
 		this.settledAtlasSampler = null;
@@ -1990,42 +2033,12 @@ final class GeometryProgram {
 		return Math.max(16, this.uniforms.size());
 	}
 
-	/**
-	 * The whole of this program's uniform block, as the one slice that names it.
-	 * <p>
-	 * Both its arguments are fixed for as long as the ring hands back the same buffer: the offset is
-	 * nought and the length is the block's own size, which is what the ring was built against. Built
-	 * again at every bind, it was one object per entity submitted and per Sodium region drawn, twice
-	 * over on a frame with a shadow map. Kept beside the buffer it was cut from, it is one a frame:
-	 * the ring turns once, at the close of the frame, and a turn is the only thing that can make the
-	 * old one name the wrong memory.
-	 * <p>
-	 * {@link #release} drops it with the ring, so a slice never outlives the buffer under it.
-	 */
+	/** The whole of this program's uniform block for the current frame. */
 	private GpuBufferSlice blockSlice() {
-		GpuBuffer buffer = this.block.currentBuffer();
-		if (PassTimings.keepRedoneWork()) {
-			PassTimings.censusSlice();
-
-			return buffer.slice(0, blockBytes());
-		}
-
-		int bytes = blockBytes();
-		// The length as well as the buffer, though only the buffer can move today: the block's size
-		// is settled at translation and a translation goes through release, which drops the ring.
-		// Comparing it costs one integer and takes a silent wrong answer off the table if that ever
-		// stops being true.
-		if (this.blockSlice == null || this.blockSliceOf != buffer || this.blockSliceBytes != bytes) {
-			PassTimings.censusSlice();
-			this.blockSlice = buffer.slice(0, bytes);
-			this.blockSliceOf = buffer;
-			this.blockSliceBytes = bytes;
-		}
-
 		return this.blockSlice;
 	}
 
-	private void writeBlock() {
+	private void writeBlock(GpuDevice device) {
 		// Before the block and never once for the run: the two conventions alternate inside one
 		// frame now that the shadow map is ours and the game's targets are not, and what a vertex
 		// stage does with its clip depth on the way out comes from this pair.
@@ -2036,10 +2049,13 @@ final class GeometryProgram {
 		this.values.passAlphaTest(this.loaded.alphaTest().reference());
 		this.values.renderStage(this.pass.stage());
 
-		try (GpuBufferSlice.MappedView view = this.block.currentBuffer().map(false, true)) {
+		PassTimings.censusSlice();
+		GpuBufferSlice slice = FrameUniformRing.allocate(device, blockBytes());
+		this.blockSlice = slice;
+		try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
 			ByteBuffer data = view.data();
 			data.position(0);
-			this.uniforms.write(Std140Builder.intoBuffer(data), this.values.world());
+			this.uniforms.write(data, this.values.world());
 		}
 	}
 

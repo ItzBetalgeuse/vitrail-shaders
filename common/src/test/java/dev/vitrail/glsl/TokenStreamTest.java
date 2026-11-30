@@ -1,5 +1,6 @@
 package dev.vitrail.glsl;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import dev.vitrail.glsl.GlslLexer.Kind;
@@ -45,5 +46,32 @@ class TokenStreamTest {
 		int[] after = stream.lineNumbers();
 		assertEquals(0, after[0]);
 		assertEquals(2, after[stream.size() - 1]);
+	}
+
+	@Test
+	void lockstepLineTableMatchesFreshComputationWithMultiLineInsertions() {
+		String source = "vec4 a = foo();\nvec4 b = bar();\n";
+		TokenStream stream = new TokenStream(GlslLexer.lex(source));
+		// Populate lineTable before mutations
+		stream.lineNumbers();
+
+		stream.insertTokens(List.of(
+				new TokenStream.Insertion(0, new Token(Kind.IDENTIFIER, "out", null)),
+				new TokenStream.Insertion(0, new Token(Kind.SPACE, " ", null)),
+				new TokenStream.Insertion(stream.size(), new Token(Kind.RAW, "// end\n", null))));
+
+		List<TokenStream.Closing> closings = new ArrayList<>();
+		closings.add(new TokenStream.Closing(4, "vec4(", null));
+		closings.add(new TokenStream.Closing(4, "/*line\nbreak*/", null));
+		closings.add(new TokenStream.Closing(stream.size(), ")", null));
+		stream.insertClosings(closings);
+
+		int[] maintained = stream.lineNumbers();
+		List<Token> snapshot = new ArrayList<>(stream.size());
+		for (int i = 0; i < stream.size(); i++) {
+			snapshot.add(stream.get(i));
+		}
+		int[] fresh = new TokenStream(snapshot).lineNumbers();
+		assertArrayEquals(fresh, maintained);
 	}
 }

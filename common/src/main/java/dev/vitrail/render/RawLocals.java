@@ -155,7 +155,7 @@ public final class RawLocals {
 		}
 
 		if (wantStrip) {
-			int[] stripped = PackNames.stripWords(filename, words);
+			int[] stripped = PackNames.stripWords(filename, words, wantZeroes && changed);
 			if (stripped != words) {
 				words = stripped;
 				changed = true;

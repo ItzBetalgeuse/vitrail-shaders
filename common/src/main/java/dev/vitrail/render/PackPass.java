@@ -17,9 +17,7 @@ import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.PrimitiveTopology;
-import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
 import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
@@ -39,6 +37,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.resources.Identifier;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -496,7 +495,7 @@ final class PackPass {
 		return Math.max(16, new PackUniforms(loaded.program().uniforms()).size());
 	}
 
-	void write(Std140Builder into, WorldState world) {
+	void write(ByteBuffer into, WorldState world) {
 		this.uniforms.write(into, world);
 	}
 
@@ -588,7 +587,7 @@ final class PackPass {
 	 * {@code glClear} as the FBO is bound; later writes load what the last pass left.
 	 */
 	void draw(CommandEncoder encoder, ColorTargets targets, GpuTextureView depthView,
-			GpuTextureView distantView, GpuBuffer quad, GpuBufferSlice uniforms, int screenWidth,
+			GpuTextureView distantView, GpuBufferSlice quad, GpuBufferSlice uniforms, int screenWidth,
 			int screenHeight) {
 		// The two draws are not interchangeable and neither mistake shows as an error: a final sent
 		// here has one null attachment and no target at all, and a composite sent the other way
@@ -646,7 +645,7 @@ final class PackPass {
 	 * the world showing underneath.
 	 */
 	void drawFinal(CommandEncoder encoder, GpuTextureView into, ColorTargets targets,
-			GpuTextureView depthView, GpuTextureView distantView, GpuBuffer quad,
+			GpuTextureView depthView, GpuTextureView distantView, GpuBufferSlice quad,
 			GpuBufferSlice uniforms) {
 		if (!this.last) {
 			throw new IllegalStateException(this.path + " writes " + this.attachments.size()
@@ -659,12 +658,12 @@ final class PackPass {
 	}
 
 	private void record(RenderPass pass, ColorTargets targets, GpuTextureView depthView,
-			GpuTextureView distantView, GpuBuffer quad, GpuBufferSlice uniforms) {
+			GpuTextureView distantView, GpuBufferSlice quad, GpuBufferSlice uniforms) {
 		GraphicsApi.setPipeline(pass, this.pipeline);
 		RenderSystem.bindDefaultUniforms(pass);
 		pass.setUniform(UNIFORM_BLOCK, uniforms);
 		StorageBuffers.bind(pass, this.storage);
-		pass.setVertexBuffer(0, quad.slice());
+		pass.setVertexBuffer(0, quad);
 		if (this.unusableViews.isEmpty() && bindSamplers(pass, targets, depthView, distantView)) {
 			pass.draw(VERTICES, 1, 0, 0);
 		}

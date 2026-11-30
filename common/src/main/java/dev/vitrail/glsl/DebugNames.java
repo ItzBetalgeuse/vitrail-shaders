@@ -76,19 +76,15 @@ public final class DebugNames {
 	private static final int OP_TYPE_ARRAY = 28;
 	private static final int OP_TYPE_RUNTIME_ARRAY = 29;
 	private static final int OP_TYPE_POINTER = 32;
+	private static final int OP_FUNCTION = 54;
 	private static final int OP_VARIABLE = 59;
 
 	/**
-	 * The storage classes whose names are read from outside the module: uniforms, samplers and the
-	 * storage images a pack declares, all three {@code UniformConstant} or {@code Uniform} in what
-	 * glslang emits, the storage blocks ({@code StorageBuffer}), the push constants, and the stage
-	 * interface ({@code Input}, {@code Output}). {@code Image} is in the list for the sake of a
-	 * module that uses that class rather than because glslang writes one.
-	 * {@code Private}, {@code Function} and {@code Workgroup} are
-	 * deliberately absent: a pack's globals, its locals and a compute's shared variables are
-	 * nobody's business but the module's.
+	 * Bitmask of storage classes whose names are read from outside the module: UniformConstant (0),
+	 * Input (1), Uniform (2), Output (3), PushConstant (9), Image (11), and StorageBuffer (12).
 	 */
-	private static final int[] KEPT_CLASSES = {0, 1, 2, 3, 9, 11, 12};
+	private static final int KEPT_CLASS_MASK = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+			| (1 << 9) | (1 << 11) | (1 << 12);
 
 	private DebugNames() {
 	}
@@ -118,14 +114,41 @@ public final class DebugNames {
 	 * four words, so the operand reads below need no bound of their own.
 	 */
 	public static Result strip(int[] words) {
-		if (!LocalZeroes.readable(words)) {
+		int limit = LocalZeroes.firstFunctionOrInvalid(words);
+		if (limit < 0) {
 			return new Result(words, 0);
 		}
 
-		BitSet kept = keptIds(words);
-		int dropped = 0;
-		int keptWords = HEADER_WORDS;
+		return stripSection(words, limit);
+	}
+
+	/**
+	 * Strips non-external debug names from a module that has already been validated by
+	 * {@link LocalZeroes#apply(int[])}, avoiding a second full-module validation pass.
+	 */
+	public static Result stripValidated(int[] words) {
+		if (words.length < HEADER_WORDS) {
+			return new Result(words, 0);
+		}
+
+		int limit = words.length;
 		for (int at = HEADER_WORDS; at < words.length; ) {
+			int word = words[at];
+			if ((word & 0xFFFF) == OP_FUNCTION) {
+				limit = at;
+				break;
+			}
+			at += word >>> 16;
+		}
+
+		return stripSection(words, limit);
+	}
+
+	private static Result stripSection(int[] words, int limit) {
+		BitSet kept = keptIds(words, limit);
+		int dropped = 0;
+		int keptWords = HEADER_WORDS + (words.length - limit);
+		for (int at = HEADER_WORDS; at < limit; ) {
 			int length = words[at] >>> 16;
 			if (drops(words, at, kept)) {
 				dropped++;
@@ -142,13 +165,19 @@ public final class DebugNames {
 		int[] out = new int[keptWords];
 		System.arraycopy(words, 0, out, 0, HEADER_WORDS);
 		int write = HEADER_WORDS;
-		for (int at = HEADER_WORDS; at < words.length; ) {
+		for (int at = HEADER_WORDS; at < limit; ) {
 			int length = words[at] >>> 16;
 			if (!drops(words, at, kept)) {
 				System.arraycopy(words, at, out, write, length);
 				write += length;
 			}
 			at += length;
+		}
+
+		// Copy all function bodies verbatim in one bulk copy (no OpName/OpMemberName appears
+		// after the first OpFunction in SPIR-V).
+		if (limit < words.length) {
+			System.arraycopy(words, limit, out, write, words.length - limit);
 		}
 
 		return new Result(out, dropped);
@@ -172,20 +201,14 @@ public final class DebugNames {
 
 	/**
 	 * The ids whose names survive: each variable of a kept storage class, and the type it points
-	 * at with its arrays unwrapped, which is where a block's member names hang.
+	 * at with its arrays unwrapped, which is where a block's member names hang. Scans only the
+	 * pre-function header/type/global section ({@code [HEADER_WORDS, limit)}).
 	 */
-	private static BitSet keptIds(int[] words) {
+	private static BitSet keptIds(int[] words, int limit) {
 		BitSet kept = new BitSet();
-		// Bound is the header's fourth word, so every id a well formed module uses fits under it.
-		// Clamped at BOTH ends rather than trusted. Every id costs at least the two words of the
-		// instruction that mints it, so a bound above the module's own length is not a bound, and
-		// sizing the tables from it would allocate whatever a broken header happened to ask for. A
-		// bound a module UNDERSTATES is left alone, and what that costs is written down rather than
-		// guarded: an id past the tables is not followed, so the type name of a block declared past
-		// the bound would go, and the module saying so is the broken one.
 		int[] pointee = new int[Math.min(Math.max(words[3], 1), words.length)];
 		int[] element = new int[pointee.length];
-		for (int at = HEADER_WORDS; at < words.length; ) {
+		for (int at = HEADER_WORDS; at < limit; ) {
 			int length = words[at] >>> 16;
 			int opcode = words[at] & 0xFFFF;
 			switch (opcode) {
@@ -206,9 +229,6 @@ public final class DebugNames {
 							kept.set(id);
 						}
 						int type = inRange(words[at + 1], pointee) ? pointee[words[at + 1]] : 0;
-						// An array of arrays of a block is the deepest thing GLSL declares, so two
-						// unwraps answer every real module. The loop allows eight and stops there
-						// rather than trusting a module not to point an array at itself.
 						for (int step = 0; step < 8 && type > 0; step++) {
 							kept.set(type);
 							int inner = inRange(type, element) ? element[type] : 0;
@@ -233,12 +253,7 @@ public final class DebugNames {
 	}
 
 	private static boolean isKept(int storageClass) {
-		for (int kept : KEPT_CLASSES) {
-			if (kept == storageClass) {
-				return true;
-			}
-		}
-
-		return false;
+		return storageClass >= 0 && storageClass < 32
+				&& (KEPT_CLASS_MASK & (1 << storageClass)) != 0;
 	}
 }

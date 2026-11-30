@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 
 /**
@@ -95,6 +96,9 @@ public final class GraphicsApi {
 	 * allocations) and by {@link Same} otherwise. The game's entries are dropped in {@link #purge}.
 	 */
 	private static final Map<Object, RenderPipeline> SOURCES = new ConcurrentHashMap<>();
+
+	/** Incremented whenever compiled pipelines are purged or forgotten so callers can skip lookups. */
+	private static final AtomicInteger PIPELINE_CACHE_EPOCH = new AtomicInteger();
 
 	/**
 	 * The bytes Sodium pushes at every draw of a chunk layer, its region offset, which its own chunk
@@ -206,6 +210,14 @@ public final class GraphicsApi {
 	}
 
 	/**
+	 * Monotonic counter advanced whenever the compiled pipeline cache is purged or an entry is
+	 * forgotten, allowing hot call sites to skip map lookups while the epoch is unchanged.
+	 */
+	public static int pipelineCacheEpoch() {
+		return PIPELINE_CACHE_EPOCH.get();
+	}
+
+	/**
 	 * Files a pipeline compiled elsewhere under the description it was compiled from, so the next
 	 * {@link #compile} of that description is a lookup.
 	 *
@@ -299,6 +311,7 @@ public final class GraphicsApi {
 	 */
 	public static void forget(RenderPipeline pipeline) {
 		Held held = COMPILED.remove(pipeline);
+		PIPELINE_CACHE_EPOCH.incrementAndGet();
 		if (held != null && held.compiled() != null) {
 			undescribe(held.compiled());
 			held.compiled().close();
@@ -343,6 +356,7 @@ public final class GraphicsApi {
 		SOURCES.keySet().removeIf(key -> !DESCRIBED.containsKey(key) && COMPILED.values().stream()
 				.noneMatch(kept -> kept.compiled() != null && sourceKey(kept.compiled()).equals(key)));
 
+		PIPELINE_CACHE_EPOCH.incrementAndGet();
 		Vitrail.logger().info("Pipeline purge: {} pipelines of the pack held, {} carried over it, "
 				+ "property=vitrail.keepPackAcrossReload", ofThePack, carried);
 	}

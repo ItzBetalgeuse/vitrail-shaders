@@ -252,6 +252,15 @@ public final class TerrainProgram extends FamilyProgram {
 	}
 
 	/**
+	 * Verifies that this shadow program is compiled and writable before the shadow stage opens.
+	 *
+	 * @see GeometryProgram#readyForShadow
+	 */
+	boolean readyForShadow(GpuDevice device) {
+		return this.body.readyForShadow(device);
+	}
+
+	/**
 	 * Takes the sampler this pack's terrain reads the block atlas through, mipmaps, filtering and
 	 * anisotropy included.
 	 *

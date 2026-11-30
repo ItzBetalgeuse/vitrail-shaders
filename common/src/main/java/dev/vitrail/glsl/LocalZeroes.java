@@ -1,6 +1,7 @@
 package dev.vitrail.glsl;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -149,30 +150,35 @@ public final class LocalZeroes {
 	 *         SPIR-V, a new one otherwise
 	 */
 	public static Result apply(int[] words) {
-		if (!readable(words)) {
+		int firstFunction = firstFunctionOrInvalid(words);
+		if (firstFunction < 0) {
 			return new Result(words, 0, 0);
 		}
 
-		Types types = Types.read(words);
-
-		// The bare globals, in declaration order, which is the index every function knows them by
-		// behind its own parameters; the entry points; the undefined values, wherever they stand;
-		// then each function.
+		int idBound = Math.min(Math.max(words[3], 1), words.length);
+		Types types = new Types(idBound);
 		List<Integer> entryPoints = new ArrayList<>();
 		List<Integer> privateIds = new ArrayList<>();
 		List<Integer> privateAt = new ArrayList<>();
-		// An undefined value's instruction position, and the type whose null it becomes.
 		Map<Integer, Integer> undefAt = new LinkedHashMap<>();
+
+		// Single pre-function scan collecting types, entry points, module-scope private variables,
+		// and global OpUndefs. In SPIR-V all OpType*, OpEntryPoint, and StorageClass Private
+		// OpVariable instructions strictly precede the first OpFunction.
 		int at = HEADER_WORDS;
-		while (at < words.length) {
+		while (at < firstFunction) {
 			int count = words[at] >>> 16;
 			int opcode = words[at] & 0xFFFF;
-			if (opcode == OP_ENTRY_POINT && count >= 3) {
+			if (opcode >= OP_TYPE_FIRST && opcode <= OP_TYPE_LAST
+					&& opcode != OP_TYPE_FORWARD_POINTER && count >= 2) {
+				types.record(words, at, opcode, count);
+			} else if (opcode == OP_ENTRY_POINT && count >= 3) {
 				entryPoints.add(words[at + 2]);
-			} else if (opcode == OP_VARIABLE && count == 4 && words[at + 3] == STORAGE_PRIVATE
-					&& types.zeroablePointee(words[at + 1]) != null) {
-				privateIds.add(words[at + 2]);
-				privateAt.add(at);
+			} else if (opcode == OP_VARIABLE && count == 4 && words[at + 3] == STORAGE_PRIVATE) {
+				if (types.zeroablePointee(words[at + 1]) >= 0) {
+					privateIds.add(words[at + 2]);
+					privateAt.add(at);
+				}
 			} else if (opcode == OP_UNDEF && count == 3 && types.zeroable(words[at + 1])) {
 				undefAt.put(at, words[at + 1]);
 			}
@@ -180,14 +186,25 @@ public final class LocalZeroes {
 			at += count;
 		}
 
+		int[] privateIdArray = new int[privateIds.size()];
+		for (int i = 0; i < privateIdArray.length; i++) {
+			privateIdArray[i] = privateIds.get(i);
+		}
+
+		int[] scratchDirect = new int[idBound];
+		int[] scratchAlias = new int[idBound];
+		Arrays.fill(scratchDirect, -1);
+		Arrays.fill(scratchAlias, -1);
+
 		List<Function> functions = new ArrayList<>();
-		at = HEADER_WORDS;
+		at = firstFunction;
 		while (at < words.length) {
 			int count = words[at] >>> 16;
 			if ((words[at] & 0xFFFF) == OP_FUNCTION) {
-				Function function = Function.read(words, at, types, privateIds);
+				Function function = Function.read(words, at, types, privateIdArray,
+						scratchDirect, scratchAlias, undefAt);
 				functions.add(function);
-				at = function.end();
+				at = function.end;
 				continue;
 			}
 
@@ -196,7 +213,8 @@ public final class LocalZeroes {
 
 		// The variables to zero, keyed by the position of their instruction.
 		Map<Integer, Integer> zeroAt = new LinkedHashMap<>();
-		readFirst(words, functions, entryPoints, privateAt, types, zeroAt);
+		readFirst(words, idBound, functions, entryPoints, privateIdArray, privateAt, types,
+				scratchDirect, scratchAlias, zeroAt);
 
 		if (zeroAt.isEmpty() && undefAt.isEmpty()) {
 			return new Result(words, 0, 0);
@@ -264,11 +282,14 @@ public final class LocalZeroes {
 					to += 3;
 				}
 
-				for (int id : undefsByType.getOrDefault(type, List.of())) {
-					out[to] = CONSTANT_NULL_HEAD;
-					out[to + 1] = type;
-					out[to + 2] = id;
-					to += 3;
+				List<Integer> undefIds = undefsByType.get(type);
+				if (undefIds != null) {
+					for (int i = 0; i < undefIds.size(); i++) {
+						out[to] = CONSTANT_NULL_HEAD;
+						out[to + 1] = type;
+						out[to + 2] = undefIds.get(i);
+						to += 3;
+					}
 				}
 			}
 		}
@@ -283,93 +304,173 @@ public final class LocalZeroes {
 	 * operand: past this, an instruction that declares four words HAS four words.
 	 */
 	static boolean readable(int[] words) {
-		return words.length >= HEADER_WORDS && words[0] == MAGIC && wellFormed(words);
+		return firstFunctionOrInvalid(words) >= 0;
 	}
 
-	/** Whether every instruction's word count keeps inside the module. */
-	private static boolean wellFormed(int[] words) {
+	/**
+	 * Validates the SPIR-V header and every instruction word count in a single pass, returning the
+	 * word offset of the first {@code OpFunction} (or {@code words.length} if there are none), or
+	 * {@code -1} if the module is malformed.
+	 */
+	static int firstFunctionOrInvalid(int[] words) {
+		if (words.length < HEADER_WORDS || words[0] != MAGIC) {
+			return -1;
+		}
+
+		int firstFunction = words.length;
 		int at = HEADER_WORDS;
 		while (at < words.length) {
-			int count = words[at] >>> 16;
+			int word = words[at];
+			int count = word >>> 16;
 			if (count == 0 || at + count > words.length) {
-				return false;
+				return -1;
+			}
+
+			if (firstFunction == words.length && (word & 0xFFFF) == OP_FUNCTION) {
+				firstFunction = at;
 			}
 
 			at += count;
 		}
 
-		return true;
+		return firstFunction;
 	}
 
 	/**
 	 * The type declarations of a module, which all stand before its first function: each type's
-	 * opcode and the types it is made of.
+	 * opcode and the types it is made of. Stored in dense arrays indexed by SPIR-V id with
+	 * memoized zeroability, falling back to maps only for malformed ids outside the module bound.
 	 */
-	private record Types(Map<Integer, Integer> opcodes, Map<Integer, int[]> members,
-			Map<Integer, Integer> pointees) {
+	private static final class Types {
 
-		static Types read(int[] words) {
-			Map<Integer, Integer> opcodes = new HashMap<>();
-			Map<Integer, int[]> members = new HashMap<>();
-			Map<Integer, Integer> pointees = new HashMap<>();
-			int at = HEADER_WORDS;
-			while (at < words.length) {
-				int count = words[at] >>> 16;
-				int opcode = words[at] & 0xFFFF;
-				// A forward pointer declaration's first operand is the pointer type it announces,
-				// not a result id of its own.
-				if (opcode >= OP_TYPE_FIRST && opcode <= OP_TYPE_LAST
-						&& opcode != OP_TYPE_FORWARD_POINTER && count >= 2) {
-					int id = words[at + 1];
-					opcodes.put(id, opcode);
-					if (opcode == OP_TYPE_POINTER && count >= 4) {
-						pointees.put(id, words[at + 3]);
-					} else if (opcode == OP_TYPE_ARRAY && count >= 3) {
-						members.put(id, new int[] {words[at + 2]});
-					} else if (opcode == OP_TYPE_STRUCT) {
-						int[] made = new int[count - 2];
-						System.arraycopy(words, at + 2, made, 0, made.length);
-						members.put(id, made);
-					}
+		private static final byte UNKNOWN = 0;
+		private static final byte NOT_ZEROABLE = 1;
+		private static final byte ZEROABLE = 2;
+
+		private final int[] opcodes;
+		private final int[] pointees;
+		private final int[][] members;
+		private final byte[] zeroableMemo;
+		private Map<Integer, Integer> extraOpcodes;
+		private Map<Integer, Integer> extraPointees;
+		private Map<Integer, int[]> extraMembers;
+
+		Types(int idBound) {
+			this.opcodes = new int[idBound];
+			this.pointees = new int[idBound];
+			this.members = new int[idBound][];
+			this.zeroableMemo = new byte[idBound];
+		}
+
+		void record(int[] words, int at, int opcode, int count) {
+			int id = words[at + 1];
+			if (id > 0 && id < this.opcodes.length) {
+				this.opcodes[id] = opcode;
+				if (opcode == OP_TYPE_POINTER && count >= 4) {
+					this.pointees[id] = words[at + 3];
+				} else if (opcode == OP_TYPE_ARRAY && count >= 3) {
+					this.members[id] = new int[] {words[at + 2]};
+				} else if (opcode == OP_TYPE_STRUCT) {
+					int[] made = new int[count - 2];
+					System.arraycopy(words, at + 2, made, 0, made.length);
+					this.members[id] = made;
 				}
-
-				at += count;
+				return;
 			}
 
-			return new Types(opcodes, members, pointees);
+			if (this.extraOpcodes == null) {
+				this.extraOpcodes = new HashMap<>();
+				this.extraPointees = new HashMap<>();
+				this.extraMembers = new HashMap<>();
+			}
+
+			this.extraOpcodes.put(id, opcode);
+			if (opcode == OP_TYPE_POINTER && count >= 4) {
+				this.extraPointees.put(id, words[at + 3]);
+			} else if (opcode == OP_TYPE_ARRAY && count >= 3) {
+				this.extraMembers.put(id, new int[] {words[at + 2]});
+			} else if (opcode == OP_TYPE_STRUCT) {
+				int[] made = new int[count - 2];
+				System.arraycopy(words, at + 2, made, 0, made.length);
+				this.extraMembers.put(id, made);
+			}
 		}
 
 		/**
-		 * The pointee a null constant would name for a variable of this pointer type, or null when
+		 * The pointee a null constant would name for a variable of this pointer type, or -1 when
 		 * that pointee is not one {@code OpConstantNull} may name.
 		 */
-		Integer zeroablePointee(int pointerType) {
-			Integer pointee = this.pointees.get(pointerType);
+		int zeroablePointee(int pointerType) {
+			int pointee;
+			if (pointerType > 0 && pointerType < this.pointees.length) {
+				pointee = this.pointees[pointerType];
+				if (pointee == 0) {
+					return -1;
+				}
+			} else if (this.extraPointees != null) {
+				Integer extra = this.extraPointees.get(pointerType);
+				if (extra == null) {
+					return -1;
+				}
+				pointee = extra;
+			} else {
+				return -1;
+			}
 
-			return pointee != null && zeroable(pointee) ? pointee : null;
+			return zeroable(pointee) ? pointee : -1;
 		}
 
 		/**
 		 * Whether {@code OpConstantNull} may name this type: anything but an opaque handle, a
-		 * runtime array, a pointer, or a composite holding one of those at any depth, none of
-		 * which a bare variable of a translated pack ever has.
+		 * runtime array, a pointer, or a composite holding one of those at any depth.
 		 */
 		boolean zeroable(int type) {
-			Integer opcode = this.opcodes.get(type);
-			if (opcode == null
+			boolean inRange = type > 0 && type < this.opcodes.length;
+			if (inRange) {
+				byte cached = this.zeroableMemo[type];
+				if (cached != UNKNOWN) {
+					return cached == ZEROABLE;
+				}
+			}
+
+			int opcode;
+			if (inRange) {
+				opcode = this.opcodes[type];
+			} else {
+				Integer extra = this.extraOpcodes == null ? null : this.extraOpcodes.get(type);
+				opcode = extra == null ? 0 : extra;
+			}
+
+			if (opcode == 0
 					|| opcode == OP_TYPE_IMAGE
 					|| opcode == OP_TYPE_SAMPLER
 					|| opcode == OP_TYPE_SAMPLED_IMAGE
 					|| opcode == OP_TYPE_RUNTIME_ARRAY
 					|| opcode == OP_TYPE_OPAQUE
 					|| opcode == OP_TYPE_POINTER) {
+				if (inRange) {
+					this.zeroableMemo[type] = NOT_ZEROABLE;
+				}
 				return false;
 			}
 
-			for (int member : this.members.getOrDefault(type, new int[0])) {
-				if (!zeroable(member)) {
-					return false;
+			if (inRange) {
+				// Guard against malformed cyclic type definitions before recursing.
+				this.zeroableMemo[type] = NOT_ZEROABLE;
+			}
+
+			int[] sub = inRange ? this.members[type]
+					: (this.extraMembers == null ? null : this.extraMembers.get(type));
+			if (sub != null) {
+				for (int i = 0; i < sub.length; i++) {
+					if (!zeroable(sub[i])) {
+						return false;
+					}
 				}
+			}
+
+			if (inRange) {
+				this.zeroableMemo[type] = ZEROABLE;
 			}
 
 			return true;
@@ -377,7 +478,7 @@ public final class LocalZeroes {
 	}
 
 	/** One basic block of a function: where its instructions start and end, and where it goes. */
-	private record Block(int start, int end, List<Integer> successors, boolean returns) {
+	private record Block(int start, int end, int[] successors, boolean returns) {
 	}
 
 	/**
@@ -397,45 +498,88 @@ public final class LocalZeroes {
 	}
 
 	/**
-	 * One function, read once: its blocks, and the pointers the walk tracks under one index each,
-	 * which are its parameters first, then the module's bare globals, then its own bare locals.
-	 * Aliases are the access chains and copies made of a tracked pointer, which name the same
-	 * variable.
-	 *
-	 * @param shared  how many indices the parameters and the globals take, which is what a summary
-	 *                speaks about
-	 * @param localAt the instruction position of each tracked local, by its index less
-	 *                {@code shared}
+	 * One function, read once: its blocks, precomputed CFG predecessors, and compact tables of its
+	 * tracked pointer ids and alias ids.
 	 */
-	private record Function(int id, int end, int parameters, int shared, List<Block> blocks,
-			Map<Integer, Integer> labelToBlock, Map<Integer, Integer> index,
-			List<Integer> localAt, Map<Integer, Integer> aliases) {
+	private static final class Function {
 
-		static Function read(int[] words, int start, Types types, List<Integer> privateIds) {
+		final int id;
+		final int end;
+		final int parameters;
+		final int shared;
+		final Block[] blocks;
+		final int[][] predecessors;
+		final int[] directIds;
+		final int[] directIndices;
+		final int[] aliasIds;
+		final int[] aliasIndices;
+		final int[] localAt;
+
+		Function(int id, int end, int parameters, int shared, Block[] blocks, int[][] predecessors,
+				int[] directIds, int[] directIndices, int[] aliasIds, int[] aliasIndices,
+				int[] localAt) {
+			this.id = id;
+			this.end = end;
+			this.parameters = parameters;
+			this.shared = shared;
+			this.blocks = blocks;
+			this.predecessors = predecessors;
+			this.directIds = directIds;
+			this.directIndices = directIndices;
+			this.aliasIds = aliasIds;
+			this.aliasIndices = aliasIndices;
+			this.localAt = localAt;
+		}
+
+		static Function read(int[] words, int start, Types types, int[] privateIds,
+				int[] scratchDirect, int[] scratchAlias, Map<Integer, Integer> undefAt) {
 			int id = words[start + 2];
+			int bound = scratchDirect.length;
 			List<Block> blocks = new ArrayList<>();
 			Map<Integer, Integer> labelToBlock = new HashMap<>();
-			Map<Integer, Integer> index = new LinkedHashMap<>();
-			List<Integer> localAt = new ArrayList<>();
-			Map<Integer, Integer> aliases = new HashMap<>();
+			IntList directIds = new IntList();
+			IntList directIndices = new IntList();
+			IntList aliasIds = new IntList();
+			IntList aliasIndices = new IntList();
+			IntList localAt = new IntList();
+			Map<Integer, Integer> extraDirect = null;
+			Map<Integer, Integer> extraAlias = null;
+
 			int parameters = 0;
 			int at = start + (words[start] >>> 16);
 			while (at < words.length && (words[at] & 0xFFFF) == OP_FUNCTION_PARAMETER) {
-				// Every parameter takes an index, opaque ones included, so that a call site's
-				// argument positions and the summary's bits line up.
-				if (types.zeroablePointee(words[at + 1]) != null) {
-					index.put(words[at + 2], parameters);
+				if (types.zeroablePointee(words[at + 1]) >= 0) {
+					int paramId = words[at + 2];
+					directIds.add(paramId);
+					directIndices.add(parameters);
+					if (paramId > 0 && paramId < bound) {
+						scratchDirect[paramId] = parameters;
+					} else {
+						if (extraDirect == null) {
+							extraDirect = new HashMap<>();
+						}
+						extraDirect.put(paramId, parameters);
+					}
 				}
 
 				parameters++;
 				at += words[at] >>> 16;
 			}
 
-			for (int k = 0; k < privateIds.size(); k++) {
-				index.put(privateIds.get(k), parameters + k);
+			for (int k = 0; k < privateIds.length; k++) {
+				int privId = privateIds[k];
+				int idx = parameters + k;
+				if (privId > 0 && privId < bound) {
+					scratchDirect[privId] = idx;
+				} else {
+					if (extraDirect == null) {
+						extraDirect = new HashMap<>();
+					}
+					extraDirect.put(privId, idx);
+				}
 			}
 
-			int shared = parameters + privateIds.size();
+			int shared = parameters + privateIds.length;
 			int blockStart = -1;
 			while (at < words.length) {
 				int count = words[at] >>> 16;
@@ -449,17 +593,39 @@ public final class LocalZeroes {
 					blockStart = at;
 					labelToBlock.put(words[at + 1], blocks.size());
 				} else if (opcode == OP_VARIABLE && count == 4 && words[at + 3] == STORAGE_FUNCTION) {
-					if (types.zeroablePointee(words[at + 1]) != null) {
-						index.put(words[at + 2], shared + localAt.size());
+					if (types.zeroablePointee(words[at + 1]) >= 0) {
+						int varId = words[at + 2];
+						int idx = shared + localAt.size();
+						directIds.add(varId);
+						directIndices.add(idx);
 						localAt.add(at);
+						if (varId > 0 && varId < bound) {
+							scratchDirect[varId] = idx;
+						} else {
+							if (extraDirect == null) {
+								extraDirect = new HashMap<>();
+							}
+							extraDirect.put(varId, idx);
+						}
 					}
+				} else if (opcode == OP_UNDEF && count == 3 && types.zeroable(words[at + 1])) {
+					undefAt.put(at, words[at + 1]);
 				} else if (opcode == OP_ACCESS_CHAIN || opcode == OP_IN_BOUNDS_ACCESS_CHAIN
 						|| opcode == OP_PTR_ACCESS_CHAIN || opcode == OP_COPY_OBJECT) {
-					// In the module's order, which is the order a definition precedes its uses in
-					// the structured control flow glslang emits.
-					Integer base = base(words[at + 3], index, aliases);
-					if (base != null) {
-						aliases.put(words[at + 2], base);
+					int src = words[at + 3];
+					int base = lookupBase(src, scratchDirect, scratchAlias, extraDirect, extraAlias);
+					if (base >= 0) {
+						int aliasId = words[at + 2];
+						aliasIds.add(aliasId);
+						aliasIndices.add(base);
+						if (aliasId > 0 && aliasId < bound) {
+							scratchAlias[aliasId] = base;
+						} else {
+							if (extraAlias == null) {
+								extraAlias = new HashMap<>();
+							}
+							extraAlias.put(aliasId, base);
+						}
 					}
 				} else if (terminator(opcode)) {
 					blocks.add(new Block(blockStart, at + count, successors(words, at),
@@ -470,12 +636,90 @@ public final class LocalZeroes {
 				at += count;
 			}
 
-			return new Function(id, at, parameters, shared, blocks, labelToBlock, index, localAt,
-					aliases);
+			// Clear touched scratch entries so the next function starts clean.
+			for (int i = 0; i < directIds.size(); i++) {
+				int did = directIds.get(i);
+				if (did > 0 && did < bound) {
+					scratchDirect[did] = -1;
+				}
+			}
+
+			for (int i = 0; i < privateIds.length; i++) {
+				int pid = privateIds[i];
+				if (pid > 0 && pid < bound) {
+					scratchDirect[pid] = -1;
+				}
+			}
+
+			for (int i = 0; i < aliasIds.size(); i++) {
+				int aid = aliasIds.get(i);
+				if (aid > 0 && aid < bound) {
+					scratchAlias[aid] = -1;
+				}
+			}
+
+			int blockCount = blocks.size();
+			Block[] blockArray = blocks.toArray(Block[]::new);
+			int[] predCounts = new int[blockCount];
+			for (int b = 0; b < blockCount; b++) {
+				for (int label : blockArray[b].successors) {
+					Integer target = labelToBlock.get(label);
+					if (target != null) {
+						predCounts[target]++;
+					}
+				}
+			}
+
+			int[][] predecessors = new int[blockCount][];
+			for (int b = 0; b < blockCount; b++) {
+				predecessors[b] = predCounts[b] == 0 ? EMPTY_INTS : new int[predCounts[b]];
+			}
+
+			Arrays.fill(predCounts, 0);
+			for (int b = 0; b < blockCount; b++) {
+				for (int label : blockArray[b].successors) {
+					Integer target = labelToBlock.get(label);
+					if (target != null) {
+						int t = target;
+						predecessors[t][predCounts[t]++] = b;
+					}
+				}
+			}
+
+			return new Function(id, at, parameters, shared, blockArray, predecessors,
+					directIds.toArray(), directIndices.toArray(), aliasIds.toArray(),
+					aliasIndices.toArray(), localAt.toArray());
 		}
 
 		int tracked() {
-			return this.shared + this.localAt.size();
+			return this.shared + this.localAt.length;
+		}
+	}
+
+	private static final int[] EMPTY_INTS = new int[0];
+
+	private static final class IntList {
+
+		private int[] data = new int[16];
+		private int size;
+
+		void add(int value) {
+			if (this.size == this.data.length) {
+				this.data = Arrays.copyOf(this.data, this.data.length * 2);
+			}
+			this.data[this.size++] = value;
+		}
+
+		int size() {
+			return this.size;
+		}
+
+		int get(int index) {
+			return this.data[index];
+		}
+
+		int[] toArray() {
+			return this.size == 0 ? EMPTY_INTS : Arrays.copyOf(this.data, this.size);
 		}
 	}
 
@@ -484,24 +728,40 @@ public final class LocalZeroes {
 	 * store reaches it: a local by the walk of its function, a global by the walk of each entry
 	 * point, the functions' summaries refined together until none moves.
 	 */
-	private static void readFirst(int[] words, List<Function> functions, List<Integer> entryPoints,
-			List<Integer> privateAt, Types types, Map<Integer, Integer> zeroAt) {
-		Map<Integer, Function> byId = new HashMap<>();
-		Map<Integer, Summary> summaries = new HashMap<>();
-		for (Function function : functions) {
-			byId.put(function.id(), function);
-			summaries.put(function.id(), Summary.unknown(function.shared()));
+	private static void readFirst(int[] words, int idBound, List<Function> functions,
+			List<Integer> entryPoints, int[] privateIds, List<Integer> privateAt, Types types,
+			int[] scratchDirect, int[] scratchAlias, Map<Integer, Integer> zeroAt) {
+		int funcCount = functions.size();
+		Function[] funcArray = functions.toArray(Function[]::new);
+		Summary[] summaries = new Summary[funcCount];
+		BitSet[] needs = new BitSet[funcCount];
+		int[] idToFunc = new int[idBound];
+		Arrays.fill(idToFunc, -1);
+		Map<Integer, Integer> extraIdToFunc = null;
+		for (int i = 0; i < funcCount; i++) {
+			Function function = funcArray[i];
+			summaries[i] = Summary.unknown(function.shared);
+			needs[i] = new BitSet(function.tracked());
+			if (function.id > 0 && function.id < idBound) {
+				idToFunc[function.id] = i;
+			} else {
+				if (extraIdToFunc == null) {
+					extraIdToFunc = new HashMap<>();
+				}
+				extraIdToFunc.put(function.id, i);
+			}
 		}
 
-		Map<Integer, BitSet> needs = new HashMap<>();
 		for (int round = 0; round < MOST_ROUNDS; round++) {
 			boolean moved = false;
-			for (Function function : functions) {
-				BitSet read = new BitSet(function.tracked());
-				Summary summary = walk(words, function, byId, summaries, read);
-				needs.put(function.id(), read);
-				if (!summary.equals(summaries.get(function.id()))) {
-					summaries.put(function.id(), summary);
+			for (int i = 0; i < funcCount; i++) {
+				Function function = funcArray[i];
+				BitSet read = needs[i];
+				read.clear();
+				Summary summary = walk(words, function, privateIds, funcArray, summaries,
+						idToFunc, extraIdToFunc, scratchDirect, scratchAlias, read);
+				if (!summary.equals(summaries[i])) {
+					summaries[i] = summary;
 					moved = true;
 				}
 			}
@@ -511,15 +771,16 @@ public final class LocalZeroes {
 			}
 		}
 
-		for (Function function : functions) {
-			BitSet read = needs.get(function.id());
-			boolean root = entryPoints.contains(function.id());
+		for (int i = 0; i < funcCount; i++) {
+			Function function = funcArray[i];
+			BitSet read = needs[i];
+			boolean root = entryPoints.contains(function.id);
 			for (int index = read.nextSetBit(0); index >= 0; index = read.nextSetBit(index + 1)) {
 				int position;
-				if (index >= function.shared()) {
-					position = function.localAt().get(index - function.shared());
-				} else if (root && index >= function.parameters()) {
-					position = privateAt.get(index - function.parameters());
+				if (index >= function.shared) {
+					position = function.localAt[index - function.shared];
+				} else if (root && index >= function.parameters) {
+					position = privateAt.get(index - function.parameters);
 				} else {
 					continue;
 				}
@@ -535,150 +796,222 @@ public final class LocalZeroes {
 	 * Marks in {@code read} every tracked pointer some block reads while it is not yet stored, and
 	 * returns what the function's parameters and the globals look like from a call site.
 	 */
-	private static Summary walk(int[] words, Function function, Map<Integer, Function> byId,
-			Map<Integer, Summary> summaries, BitSet read) {
+	private static Summary walk(int[] words, Function function, int[] privateIds,
+			Function[] functions, Summary[] summaries, int[] idToFunc,
+			Map<Integer, Integer> extraIdToFunc, int[] scratchDirect, int[] scratchAlias,
+			BitSet read) {
 		int tracked = function.tracked();
-		List<Block> blocks = function.blocks();
-		if (blocks.isEmpty()) {
-			return Summary.unknown(function.shared());
+		Block[] blocks = function.blocks;
+		int blockCount = blocks.length;
+		if (blockCount == 0) {
+			return Summary.unknown(function.shared);
 		}
 
-		List<List<Integer>> predecessors = new ArrayList<>();
-		for (int index = 0; index < blocks.size(); index++) {
-			predecessors.add(new ArrayList<>());
-		}
-
-		for (int index = 0; index < blocks.size(); index++) {
-			for (int label : blocks.get(index).successors()) {
-				Integer target = function.labelToBlock().get(label);
-				if (target != null) {
-					predecessors.get(target).add(index);
+		int bound = scratchDirect.length;
+		Map<Integer, Integer> extraDirect = null;
+		Map<Integer, Integer> extraAlias = null;
+		for (int i = 0; i < function.directIds.length; i++) {
+			int did = function.directIds[i];
+			if (did > 0 && did < bound) {
+				scratchDirect[did] = function.directIndices[i];
+			} else {
+				if (extraDirect == null) {
+					extraDirect = new HashMap<>();
 				}
+				extraDirect.put(did, function.directIndices[i]);
 			}
 		}
 
-		BitSet[] in = new BitSet[blocks.size()];
-		BitSet[] out = new BitSet[blocks.size()];
-		for (int index = 0; index < blocks.size(); index++) {
-			in[index] = new BitSet(tracked);
-			if (index > 0) {
-				in[index].set(0, tracked);
-			}
-
-			out[index] = transfer(words, function, blocks.get(index), in[index], byId, summaries,
-					null);
-		}
-
-		boolean moved = true;
-		while (moved) {
-			moved = false;
-			for (int index = 1; index < blocks.size(); index++) {
-				List<Integer> preds = predecessors.get(index);
-				if (preds.isEmpty()) {
-					continue;
+		for (int k = 0; k < privateIds.length; k++) {
+			int pid = privateIds[k];
+			int idx = function.parameters + k;
+			if (pid > 0 && pid < bound) {
+				scratchDirect[pid] = idx;
+			} else {
+				if (extraDirect == null) {
+					extraDirect = new HashMap<>();
 				}
-
-				BitSet meet = new BitSet(tracked);
-				meet.set(0, tracked);
-				for (int pred : preds) {
-					meet.and(out[pred]);
-				}
-
-				if (!meet.equals(in[index])) {
-					in[index] = meet;
-					out[index] = transfer(words, function, blocks.get(index), meet, byId, summaries,
-							null);
-					moved = true;
-				}
+				extraDirect.put(pid, idx);
 			}
 		}
 
-		// What is defined on every path that returns: a path that kills never hands anything back,
-		// so it does not weaken the meet. A function with no returning block defines everything.
-		BitSet defined = new BitSet(tracked);
-		defined.set(0, tracked);
-		for (int index = 0; index < blocks.size(); index++) {
-			transfer(words, function, blocks.get(index), in[index], byId, summaries, read);
-			if (blocks.get(index).returns()) {
-				defined.and(out[index]);
+		for (int i = 0; i < function.aliasIds.length; i++) {
+			int aid = function.aliasIds[i];
+			if (aid > 0 && aid < bound) {
+				scratchAlias[aid] = function.aliasIndices[i];
+			} else {
+				if (extraAlias == null) {
+					extraAlias = new HashMap<>();
+				}
+				extraAlias.put(aid, function.aliasIndices[i]);
 			}
 		}
 
-		return new Summary(read.get(0, function.shared()), defined.get(0, function.shared()));
+		try {
+			BitSet[] in = new BitSet[blockCount];
+			BitSet[] out = new BitSet[blockCount];
+			for (int index = 0; index < blockCount; index++) {
+				in[index] = new BitSet(tracked);
+				if (index > 0) {
+					in[index].set(0, tracked);
+				}
+
+				out[index] = new BitSet(tracked);
+				transfer(words, function, blocks[index], in[index], out[index], functions,
+						summaries, idToFunc, extraIdToFunc, scratchDirect, scratchAlias,
+						extraDirect, extraAlias, null);
+			}
+
+			BitSet meet = new BitSet(tracked);
+			boolean moved = true;
+			while (moved) {
+				moved = false;
+				for (int index = 1; index < blockCount; index++) {
+					int[] preds = function.predecessors[index];
+					if (preds.length == 0) {
+						continue;
+					}
+
+					meet.clear();
+					meet.set(0, tracked);
+					for (int p = 0; p < preds.length; p++) {
+						meet.and(out[preds[p]]);
+					}
+
+					if (!meet.equals(in[index])) {
+						in[index].clear();
+						in[index].or(meet);
+						transfer(words, function, blocks[index], in[index], out[index], functions,
+								summaries, idToFunc, extraIdToFunc, scratchDirect, scratchAlias,
+								extraDirect, extraAlias, null);
+						moved = true;
+					}
+				}
+			}
+
+			// What is defined on every path that returns: a path that kills never hands anything
+			// back, so it does not weaken the meet. A function with no returning block defines
+			// everything.
+			BitSet defined = new BitSet(tracked);
+			defined.set(0, tracked);
+			BitSet scratchOut = meet;
+			for (int index = 0; index < blockCount; index++) {
+				transfer(words, function, blocks[index], in[index], scratchOut, functions,
+						summaries, idToFunc, extraIdToFunc, scratchDirect, scratchAlias,
+						extraDirect, extraAlias, read);
+				if (blocks[index].returns) {
+					defined.and(out[index]);
+				}
+			}
+
+			return new Summary(read.get(0, function.shared), defined.get(0, function.shared));
+		} finally {
+			for (int i = 0; i < function.directIds.length; i++) {
+				int did = function.directIds[i];
+				if (did > 0 && did < bound) {
+					scratchDirect[did] = -1;
+				}
+			}
+
+			for (int k = 0; k < privateIds.length; k++) {
+				int pid = privateIds[k];
+				if (pid > 0 && pid < bound) {
+					scratchDirect[pid] = -1;
+				}
+			}
+
+			for (int i = 0; i < function.aliasIds.length; i++) {
+				int aid = function.aliasIds[i];
+				if (aid > 0 && aid < bound) {
+					scratchAlias[aid] = -1;
+				}
+			}
+		}
 	}
 
 	/**
-	 * Runs one block from a set of definitely stored pointers and returns what is definitely
-	 * stored at its end. With {@code read} given, also marks every pointer the block reads while
-	 * it is not yet stored.
+	 * Runs one block from {@code in} into {@code defined} (reused without cloning). With
+	 * {@code read} given, also marks every pointer the block reads while it is not yet stored.
 	 */
-	private static BitSet transfer(int[] words, Function function, Block block, BitSet in,
-			Map<Integer, Function> byId, Map<Integer, Summary> summaries, BitSet read) {
-		BitSet defined = (BitSet) in.clone();
-		Map<Integer, Integer> index = function.index();
-		Map<Integer, Integer> aliases = function.aliases();
-		int at = block.start();
-		while (at < block.end()) {
-			int count = words[at] >>> 16;
-			int opcode = words[at] & 0xFFFF;
+	private static void transfer(int[] words, Function function, Block block, BitSet in,
+			BitSet defined, Function[] functions, Summary[] summaries, int[] idToFunc,
+			Map<Integer, Integer> extraIdToFunc, int[] direct, int[] aliases,
+			Map<Integer, Integer> extraDirect, Map<Integer, Integer> extraAlias, BitSet read) {
+		defined.clear();
+		defined.or(in);
+		int at = block.start;
+		int end = block.end;
+		while (at < end) {
+			int word = words[at];
+			int count = word >>> 16;
+			int opcode = word & 0xFFFF;
 			switch (opcode) {
-				case OP_STORE -> define(words[at + 1], defined, index);
-				case OP_LOAD -> use(words[at + 3], defined, index, aliases, read);
+				case OP_STORE -> define(words[at + 1], defined, direct, extraDirect);
+				case OP_LOAD -> use(words[at + 3], defined, direct, aliases, extraDirect,
+						extraAlias, read);
 				case OP_COPY_MEMORY -> {
-					use(words[at + 2], defined, index, aliases, read);
-					define(words[at + 1], defined, index);
+					use(words[at + 2], defined, direct, aliases, extraDirect, extraAlias, read);
+					define(words[at + 1], defined, direct, extraDirect);
 				}
-				case OP_FUNCTION_CALL -> call(words, at, function, byId, summaries, defined, read);
+				case OP_FUNCTION_CALL -> call(words, at, function, functions, summaries, idToFunc,
+						extraIdToFunc, direct, aliases, extraDirect, extraAlias, defined, read);
 				default -> {
-					// Nothing else in what glslang emits for GLSL reads or writes a variable
-					// through its pointer.
 				}
 			}
 
 			at += count;
 		}
-
-		return defined;
 	}
 
 	/**
 	 * A call: each argument the callee may read first is read here, each one it writes on every
 	 * path is defined here, and the globals go the same way under the callee's own indices.
 	 */
-	private static void call(int[] words, int at, Function caller, Map<Integer, Function> byId,
-			Map<Integer, Summary> summaries, BitSet defined, BitSet read) {
+	private static void call(int[] words, int at, Function caller, Function[] functions,
+			Summary[] summaries, int[] idToFunc, Map<Integer, Integer> extraIdToFunc, int[] direct,
+			int[] aliases, Map<Integer, Integer> extraDirect, Map<Integer, Integer> extraAlias,
+			BitSet defined, BitSet read) {
 		int count = words[at] >>> 16;
-		Function callee = byId.get(words[at + 3]);
-		Summary summary = summaries.get(words[at + 3]);
-		Map<Integer, Integer> index = caller.index();
-		Map<Integer, Integer> aliases = caller.aliases();
+		int calleeId = words[at + 3];
+		int slot;
+		if (calleeId > 0 && calleeId < idToFunc.length) {
+			slot = idToFunc[calleeId];
+		} else {
+			Integer extra = extraIdToFunc == null ? null : extraIdToFunc.get(calleeId);
+			slot = extra == null ? -1 : extra;
+		}
+
+		Function callee = slot >= 0 ? functions[slot] : null;
+		Summary summary = slot >= 0 ? summaries[slot] : null;
 		for (int argument = 0; argument + 4 < count; argument++) {
 			int pointer = words[at + 4 + argument];
 			if (summary == null || summary.readsFirst().get(argument)) {
-				use(pointer, defined, index, aliases, read);
+				use(pointer, defined, direct, aliases, extraDirect, extraAlias, read);
 			}
 
 			if (summary != null && summary.defines().get(argument)) {
-				define(pointer, defined, index);
+				define(pointer, defined, direct, extraDirect);
 			}
 		}
 
 		if (callee == null || summary == null) {
 			// A callee this module does not define reads every global and defines none.
-			for (int k = caller.parameters(); k < caller.shared(); k++) {
-				if (!defined.get(k) && read != null) {
-					read.set(k);
+			if (read != null) {
+				for (int k = caller.parameters; k < caller.shared; k++) {
+					if (!defined.get(k)) {
+						read.set(k);
+					}
 				}
 			}
 
 			return;
 		}
 
-		int globals = caller.shared() - caller.parameters();
+		int globals = caller.shared - caller.parameters;
 		for (int k = 0; k < globals; k++) {
-			int here = caller.parameters() + k;
-			int there = callee.parameters() + k;
-			if (summary.readsFirst().get(there) && !defined.get(here) && read != null) {
+			int here = caller.parameters + k;
+			int there = callee.parameters + k;
+			if (read != null && summary.readsFirst().get(there) && !defined.get(here)) {
 				read.set(here);
 			}
 
@@ -689,28 +1022,62 @@ public final class LocalZeroes {
 	}
 
 	/** A store through the variable's own pointer defines it whole; one through a chain does not. */
-	private static void define(int pointer, BitSet defined, Map<Integer, Integer> index) {
-		Integer whole = index.get(pointer);
-		if (whole != null) {
+	private static void define(int pointer, BitSet defined, int[] direct,
+			Map<Integer, Integer> extraDirect) {
+		int whole = lookupDirect(pointer, direct, extraDirect);
+		if (whole >= 0) {
 			defined.set(whole);
 		}
 	}
 
 	/** A read of a pointer: the tracked variable behind it, if not yet stored, needs its zero. */
-	private static void use(int pointer, BitSet defined, Map<Integer, Integer> index,
-			Map<Integer, Integer> aliases, BitSet read) {
-		Integer base = base(pointer, index, aliases);
-		if (base != null && !defined.get(base) && read != null) {
+	private static void use(int pointer, BitSet defined, int[] direct, int[] aliases,
+			Map<Integer, Integer> extraDirect, Map<Integer, Integer> extraAlias, BitSet read) {
+		if (read == null) {
+			return;
+		}
+
+		int base = lookupBase(pointer, direct, aliases, extraDirect, extraAlias);
+		if (base >= 0 && !defined.get(base)) {
 			read.set(base);
 		}
 	}
 
-	/** The index of the tracked pointer an id names, directly or through an alias. */
-	private static Integer base(int pointer, Map<Integer, Integer> index,
-			Map<Integer, Integer> aliases) {
-		Integer direct = index.get(pointer);
+	private static int lookupDirect(int pointer, int[] direct, Map<Integer, Integer> extraDirect) {
+		if (pointer > 0 && pointer < direct.length) {
+			return direct[pointer];
+		}
 
-		return direct != null ? direct : aliases.get(pointer);
+		if (extraDirect != null) {
+			Integer extra = extraDirect.get(pointer);
+			return extra == null ? -1 : extra;
+		}
+
+		return -1;
+	}
+
+	private static int lookupBase(int pointer, int[] direct, int[] aliases,
+			Map<Integer, Integer> extraDirect, Map<Integer, Integer> extraAlias) {
+		if (pointer > 0 && pointer < direct.length) {
+			int d = direct[pointer];
+			return d >= 0 ? d : aliases[pointer];
+		}
+
+		if (extraDirect != null) {
+			Integer d = extraDirect.get(pointer);
+			if (d != null) {
+				return d;
+			}
+		}
+
+		if (extraAlias != null) {
+			Integer a = extraAlias.get(pointer);
+			if (a != null) {
+				return a;
+			}
+		}
+
+		return -1;
 	}
 
 	private static boolean terminator(int opcode) {
@@ -720,22 +1087,28 @@ public final class LocalZeroes {
 	}
 
 	/** The labels a terminator can go to. A switch's literals are read as single words. */
-	private static List<Integer> successors(int[] words, int at) {
+	private static int[] successors(int[] words, int at) {
 		int count = words[at] >>> 16;
 		int opcode = words[at] & 0xFFFF;
-		List<Integer> targets = new ArrayList<>();
 		if (opcode == OP_BRANCH) {
-			targets.add(words[at + 1]);
-		} else if (opcode == OP_BRANCH_CONDITIONAL) {
-			targets.add(words[at + 2]);
-			targets.add(words[at + 3]);
-		} else if (opcode == OP_SWITCH) {
-			targets.add(words[at + 2]);
-			for (int label = at + 4; label < at + count; label += 2) {
-				targets.add(words[label]);
-			}
+			return new int[] {words[at + 1]};
 		}
 
-		return targets;
+		if (opcode == OP_BRANCH_CONDITIONAL) {
+			return new int[] {words[at + 2], words[at + 3]};
+		}
+
+		if (opcode == OP_SWITCH) {
+			int cases = Math.max(0, (count - 4 + 1) / 2);
+			int[] targets = new int[1 + cases];
+			targets[0] = words[at + 2];
+			int write = 1;
+			for (int label = at + 4; label < at + count; label += 2) {
+				targets[write++] = words[label];
+			}
+			return write == targets.length ? targets : Arrays.copyOf(targets, write);
+		}
+
+		return EMPTY_INTS;
 	}
 }

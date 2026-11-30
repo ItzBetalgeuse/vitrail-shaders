@@ -17,6 +17,8 @@ import dev.vitrail.pack.model.TargetSize;
 import dev.vitrail.Vitrail;
 
 import com.mojang.blaze3d.GpuDeviceLossException;
+import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.GpuDevice;
@@ -1657,6 +1659,8 @@ public final class EntityDraw extends FamilyDraw {
 	private int scissorY;
 	private int scissorWidth;
 	private int scissorHeight;
+	private GpuBuffer lastVertexBuffer;
+	private GpuBufferSlice lastVertexSlice;
 
 	EntityDraw(PackChain owner, Path packPath, String place, Map<String, OptionValue> chosen,
 			String profile, PackValues values, int load, ChainPlan plan, TargetPlan chainTargets,
@@ -2099,7 +2103,17 @@ public final class EntityDraw extends FamilyDraw {
 		if (program.readsGameTransforms()) {
 			this.open.setUniform(LegacyGlsl.GAME_TRANSFORMS, prepared.dynamicTransforms());
 		}
-		this.open.setVertexBuffer(0, info.vertexBuffer().slice());
+		GpuBuffer vertexBuffer = info.vertexBuffer();
+		GpuBufferSlice vertexSlice;
+		if (vertexBuffer == this.lastVertexBuffer && this.lastVertexSlice != null) {
+			vertexSlice = this.lastVertexSlice;
+		} else {
+			vertexSlice = vertexBuffer.slice();
+			this.lastVertexBuffer = vertexBuffer;
+			this.lastVertexSlice = vertexSlice;
+		}
+
+		this.open.setVertexBuffer(0, vertexSlice);
 		this.open.setIndexBuffer(info.indexBuffer(), info.indexType());
 		this.open.drawIndexed(info.indexCount(), 1, info.firstIndex(), info.baseVertex(), 0);
 
@@ -2321,6 +2335,8 @@ public final class EntityDraw extends FamilyDraw {
 		this.open = null;
 		this.drawing = null;
 		this.scissorEnabled = false;
+		this.lastVertexBuffer = null;
+		this.lastVertexSlice = null;
 		if (pass != null) {
 			pass.close();
 		}

@@ -70,13 +70,14 @@ public final class PackNames {
 	 * Strips non-external debug names directly on an already-decoded SPIR-V word array so
 	 * {@link RawLocals#patchAll} can combine zeroing and name stripping in a single native copy.
 	 */
-	static int[] stripWords(String filename, int[] words) {
+	static int[] stripWords(String filename, int[] words, boolean validated) {
 		if (ShaderDebugInfo.asked() || !RawLocals.ours(filename)) {
 			return words;
 		}
 
 		WALKED.incrementAndGet();
-		DebugNames.Result result = DebugNames.strip(words);
+		DebugNames.Result result = validated ? DebugNames.stripValidated(words)
+				: DebugNames.strip(words);
 		if (!result.changed()) {
 			return words;
 		}

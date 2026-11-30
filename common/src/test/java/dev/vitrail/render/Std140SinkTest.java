@@ -6,26 +6,20 @@ import dev.vitrail.uniform.Std140Counter;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-import com.mojang.blaze3d.buffers.Std140Builder;
 import org.joml.Matrix3f;
+import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 /**
  * Holds the bytes a block member is written at to the offset the shader reads it at, which is the
  * offset {@link Std140Counter} sizes the block by.
- * <p>
- * The write goes through the game's own builder, and the game changed that builder under it: 26.3's
- * {@code putVec3} stops at twelve bytes where 26.2's padded itself to sixteen. A mat3 built out of
- * that call came out four bytes short on 26.3 and every member after it was read from the wrong
- * place, which reached the screen as Distant Horizons' land clipped away whole. The builder is the
- * one in the jar this module is compiled against, so the check holds for whichever game is built.
  */
 class Std140SinkTest {
 
 	@Test
 	void placesTheMemberAfterAMat3WhereTheCounterDoes() {
 		ByteBuffer buffer = ByteBuffer.allocate(64).order(ByteOrder.nativeOrder());
-		new Std140Sink(Std140Builder.intoBuffer(buffer)).putMat3(new Matrix3f()).putFloat(7.0F);
+		new Std140Sink(buffer).putMat3(new Matrix3f()).putFloat(7.0F);
 
 		Std140Counter counter = new Std140Counter();
 		counter.putMat3(new Matrix3f()).putFloat(7.0F);
@@ -38,9 +32,39 @@ class Std140SinkTest {
 	@Test
 	void placesTheMemberAfterAVec3AtTwelve() {
 		ByteBuffer buffer = ByteBuffer.allocate(32).order(ByteOrder.nativeOrder());
-		new Std140Sink(Std140Builder.intoBuffer(buffer)).putVec3(1.0F, 2.0F, 3.0F).putFloat(7.0F);
+		new Std140Sink(buffer).putVec3(1.0F, 2.0F, 3.0F).putFloat(7.0F);
 
 		assertEquals(16, buffer.position());
 		assertEquals(7.0F, buffer.getFloat(12), "the float after the vec3");
+	}
+
+	@Test
+	void matchesCounterAcrossMixedTypesAndNonZeroStartOffset() {
+		ByteBuffer buffer = ByteBuffer.allocate(256).order(ByteOrder.nativeOrder());
+		buffer.position(64);
+		Matrix4f m4 = new Matrix4f().identity().m30(11.0F).m33(2.0F);
+		new Std140Sink(buffer)
+				.putFloat(1.5F)
+				.putVec2(2.0F, 3.0F)
+				.putIVec3(4, 5, 6)
+				.putInt(7)
+				.putMat4(m4)
+				.putVec4(8.0F, 9.0F, 10.0F, 11.0F);
+
+		Std140Counter counter = new Std140Counter();
+		counter.putFloat(1.5F)
+				.putVec2(2.0F, 3.0F)
+				.putIVec3(4, 5, 6)
+				.putInt(7)
+				.putMat4(m4)
+				.putVec4(8.0F, 9.0F, 10.0F, 11.0F);
+
+		assertEquals(counter.size(), buffer.position() - 64);
+		assertEquals(1.5F, buffer.getFloat(64));
+		assertEquals(2.0F, buffer.getFloat(64 + 8));
+		assertEquals(4, buffer.getInt(64 + 16));
+		assertEquals(7, buffer.getInt(64 + 28));
+		assertEquals(11.0F, buffer.getFloat(64 + 32 + 48));
+		assertEquals(11.0F, buffer.getFloat(64 + 32 + 64 + 12));
 	}
 }

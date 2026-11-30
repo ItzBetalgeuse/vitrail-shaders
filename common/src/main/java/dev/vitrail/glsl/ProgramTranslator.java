@@ -154,21 +154,34 @@ public final class ProgramTranslator {
 	 */
 	public static Set<String> reads(ExpandedUnit vertex, VertexInputs inputs, AlphaTest alphaTest,
 			boolean coverage, String program, Map<String, VolumeAtlas> volumes) {
-		// Clocked like the whole translations: this half-translation is real translator work a
-		// chunk program pays before its full one, and leaving it out would undercount terrain.
-		// The caller keeps the answer per opening, so the passes a file serves clock it once.
+		return readsWithStage(vertex, inputs, alphaTest, coverage, program, volumes).reads();
+	}
+
+	/** Result of {@link #readsWithStage}, retaining a freshly prepared vertex stage on a cold miss. */
+	record PreparedReads(Set<String> reads, GlslTranslator.Stage vertexStage) {
+	}
+
+	/**
+	 * Computes vertex element reads and retains the prepared {@link GlslTranslator.Stage} on a
+	 * cold cache miss so the caller can feed it straight into {@link #translate} without preparing
+	 * the vertex shader a second time.
+	 */
+	static PreparedReads readsWithStage(ExpandedUnit vertex, VertexInputs inputs,
+			AlphaTest alphaTest, boolean coverage, String program,
+			Map<String, VolumeAtlas> volumes) {
 		long began = System.nanoTime();
 		try {
 			String key = TranslationCache.readsKeyOf(vertex, inputs, program, volumes);
 			Set<String> served = TranslationCache.lookupReads(key);
 			if (served != null) {
-				return served;
+				return new PreparedReads(served, null);
 			}
 
-			Set<String> computed = GlslTranslator.prepare(vertex, ProgramStage.VERTEX, inputs,
-					inputs.elements(), alphaTest, coverage, program, volumes).reads();
+			GlslTranslator.Stage stage = GlslTranslator.prepare(vertex, ProgramStage.VERTEX, inputs,
+					inputs.elements(), alphaTest, coverage, program, volumes);
+			Set<String> computed = stage.reads();
 			TranslationCache.storeReads(key, computed);
-			return computed;
+			return new PreparedReads(computed, stage);
 		} finally {
 			LoadClock.translation(System.nanoTime() - began);
 		}
@@ -201,12 +214,16 @@ public final class ProgramTranslator {
 	public static TranslatedProgram translate(Map<ProgramStage, ExpandedUnit> units,
 			VertexInputs inputs, List<String> boundElements, AlphaTest alphaTest, boolean coverage,
 			String program, Map<String, VolumeAtlas> volumes) {
-		// Every overload above funnels through here, which is what makes this the one place a
-		// program's whole translation can be clocked, and the one place it can be kept.
-		//
-		// The clock encloses the cache rather than sitting beside it, so a served program is
-		// counted like a translated one: the figure is what getting a program cost, whichever way
-		// it came, and a load whose translation post has collapsed says so instead of going quiet.
+		return translate(units, inputs, boundElements, alphaTest, coverage, program, volumes, null);
+	}
+
+	/**
+	 * Translates a program, optionally reusing a single-use {@link GlslTranslator.Stage} for the
+	 * vertex stage that was already prepared during {@link #readsWithStage}.
+	 */
+	static TranslatedProgram translate(Map<ProgramStage, ExpandedUnit> units,
+			VertexInputs inputs, List<String> boundElements, AlphaTest alphaTest, boolean coverage,
+			String program, Map<String, VolumeAtlas> volumes, GlslTranslator.Stage prebuiltVertex) {
 		long began = System.nanoTime();
 		try {
 			String key = TranslationCache.keyOf(units, inputs, boundElements, alphaTest, coverage,
@@ -216,8 +233,8 @@ public final class ProgramTranslator {
 				return declared(served);
 			}
 
-			TranslatedProgram built =
-					translated(units, inputs, boundElements, alphaTest, coverage, program, volumes);
+			TranslatedProgram built = translated(units, inputs, boundElements, alphaTest, coverage,
+					program, volumes, prebuiltVertex);
 			TranslationCache.store(key, built);
 
 			return declared(built);
@@ -249,13 +266,18 @@ public final class ProgramTranslator {
 
 	private static TranslatedProgram translated(Map<ProgramStage, ExpandedUnit> units,
 			VertexInputs inputs, List<String> boundElements, AlphaTest alphaTest, boolean coverage,
-			String program, Map<String, VolumeAtlas> volumes) {
+			String program, Map<String, VolumeAtlas> volumes, GlslTranslator.Stage prebuiltVertex) {
 		Map<ProgramStage, GlslTranslator.Stage> prepared = new LinkedHashMap<>();
 		for (ProgramStage stage : PIPELINE_ORDER) {
 			ExpandedUnit unit = units.get(stage);
 			if (unit != null) {
-				prepared.put(stage, GlslTranslator.prepare(unit, stage, inputs, boundElements,
-						alphaTest, coverage, program, volumes));
+				if (stage == ProgramStage.VERTEX && prebuiltVertex != null) {
+					prebuiltVertex.rebind(boundElements);
+					prepared.put(stage, prebuiltVertex);
+				} else {
+					prepared.put(stage, GlslTranslator.prepare(unit, stage, inputs, boundElements,
+							alphaTest, coverage, program, volumes));
+				}
 			}
 		}
 

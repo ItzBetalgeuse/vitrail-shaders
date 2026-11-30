@@ -31,15 +31,21 @@ import java.util.Set;
  * @param carried  what became of the file this engine kept before the settings moved, which the
  *                 caller reports and nothing else acts on. It is the only load where the values on
  *                 screen were somewhere else a moment ago
- * @param declared every name the pack declares, which is not the same question as what its menu
- *                 shows and is what the forced layer is judged against: a chosen name that is not
- *                 in here changes nothing about the pack, so the load has to say it is being
- *                 dropped. {@link #stale} judges the pack's own file against the menu instead, and
- *                 says there why
+ * @param declared   every name the pack declares, which is not the same question as what its menu
+ *                   shows and is what the forced layer is judged against: a chosen name that is not
+ *                   in here changes nothing about the pack, so the load has to say it is being
+ *                   dropped. {@link #stale} judges the pack's own file against the menu instead, and
+ *                   says there why
+ * @param options    the immutable option index scanned from the pack, kept so the immediately
+ *                   following {@link dev.vitrail.pack.source.OpenedPack} does not rescan every
+ *                   source file of the archive
+ * @param properties the immutable {@code shaders.properties} parsed alongside {@code options}, kept
+ *                   for the same reuse
  */
 public record PackSession(Path gameDirectory, Path packPath, String packFileName, PackMenu menu,
 		Set<String> declared, List<String> requiredFeatures, SettingsFile.Carried carried,
-		SettingsFile.Stored saved, Map<String, OptionValue> forced) {
+		SettingsFile.Stored saved, Map<String, OptionValue> forced, OptionIndex options,
+		ShaderProperties properties) {
 
 	public PackSession {
 		declared = Set.copyOf(declared);
@@ -51,14 +57,16 @@ public record PackSession(Path gameDirectory, Path packPath, String packFileName
 		String packFileName = packPath.getFileName().toString();
 
 		PackMenu menu;
+		OptionIndex index;
+		ShaderProperties properties;
 		Set<String> declared;
 		List<String> requiredFeatures;
 		// One opening for both, the index being what the menu is built from anyway. Read here rather
 		// than left to the loader further down because the layers are resolved before a program is
 		// translated, and a value dropped has to be named at the moment it is dropped.
 		try (ShaderPackSource source = ShaderPackSource.open(packPath)) {
-			OptionIndex index = source.options();
-			ShaderProperties properties = ShaderProperties.parse(source);
+			index = source.options();
+			properties = ShaderProperties.parse(source);
 			declared = index.names();
 			requiredFeatures = properties.requiredFeatures();
 			menu = PackMenu.build(source.packName(), index, properties,
@@ -87,7 +95,7 @@ public record PackSession(Path gameDirectory, Path packPath, String packFileName
 		return new PackSession(gameDirectory, packPath, packFileName, menu, declared,
 				requiredFeatures, carried,
 				SettingsFile.read(SettingsFile.of(gameDirectory, packFileName)),
-				SettingsLayers.forced(gameDirectory));
+				SettingsLayers.forced(gameDirectory), index, properties);
 	}
 
 	/** Where the screen writes, which is where Iris reads: one file per pack, shared by both. */

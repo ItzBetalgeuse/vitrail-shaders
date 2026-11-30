@@ -652,12 +652,7 @@ public final class ModuleCache {
 	 * class has to be unable to have, and not one of them announces itself any other way.
 	 */
 	private static void feed(MessageDigest digest, String text) {
-		byte[] raw = text.getBytes(StandardCharsets.UTF_8);
-		digest.update(new byte[] {
-				(byte) (raw.length >>> 24), (byte) (raw.length >>> 16),
-				(byte) (raw.length >>> 8), (byte) raw.length,
-		});
-		digest.update(raw);
+		DiskCacheStore.feedUtf8(digest, text);
 	}
 
 	/**

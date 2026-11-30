@@ -8,14 +8,21 @@ import com.mojang.blaze3d.vulkan.VulkanBindGroupLayout;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import com.mojang.blaze3d.vulkan.VulkanRenderPipeline;
 import dev.vitrail.render.GeometryStage;
+import dev.vitrail.render.VulkanPipelineCache;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.Struct;
 import org.lwjgl.system.StructBuffer;
+import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkAllocationCallbacks;
+import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import java.nio.LongBuffer;
 
 /**
  * Puts the geometry stage a pack ships behind the two stages the game builds every pipeline out
@@ -71,5 +78,27 @@ public abstract class VulkanRenderPipelineMixin {
 			RenderPipeline pipeline, long vertexModule, long fragmentModule,
 			CallbackInfoReturnable<VulkanRenderPipeline> callback) {
 		GeometryStage.taken(pipeline);
+	}
+
+	/**
+	 * Supplies the shared disk-backed {@code VkPipelineCache} to every graphics pipeline creation
+	 * so the driver reuses compiled GPU ISA across launches and state variants.
+	 */
+	@WrapOperation(method = "compile", require = 2,
+			at = @At(value = "INVOKE",
+					target = "Lorg/lwjgl/vulkan/VK12;vkCreateGraphicsPipelines("
+							+ "Lorg/lwjgl/vulkan/VkDevice;J"
+							+ "Lorg/lwjgl/vulkan/VkGraphicsPipelineCreateInfo$Buffer;"
+							+ "Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
+	private static int vitrail$pipelineCache(VkDevice device, long pipelineCache,
+			VkGraphicsPipelineCreateInfo.Buffer createInfos, VkAllocationCallbacks allocator,
+			LongBuffer pipelines, Operation<Integer> original) {
+		long cache = pipelineCache != 0L ? pipelineCache : VulkanPipelineCache.handle(device);
+		int result = original.call(device, cache, createInfos, allocator, pipelines);
+		if (result == VK12.VK_SUCCESS && cache != 0L) {
+			VulkanPipelineCache.markDirty();
+		}
+
+		return result;
 	}
 }
